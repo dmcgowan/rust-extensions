@@ -64,6 +64,7 @@ use crate::{
 
 pub mod monitor;
 pub mod publisher;
+mod task_v3;
 pub mod util;
 
 /// Asynchronous Main shim interface that must be implemented by all async shims.
@@ -252,13 +253,21 @@ where
             let publisher = RemotePublisher::new(&ttrpc_address).await?;
             let task = Box::new(shim.create_task_service(publisher).await)
                 as Box<dyn containerd_shim_protos::shim_async::Task + Send + Sync>;
-            let task_service = create_task(Arc::from(task));
+            let task: Arc<dyn containerd_shim_protos::shim_async::Task + Send + Sync> =
+                Arc::from(task);
 
             let Some(mut server) = create_server_with_retry(&flags).await? else {
                 signal_server_started();
                 return Ok(());
             };
-            server = server.register_service(task_service);
+
+            // Serve both service names. The two differ only in their proto
+            // package, and a shim that reports bootstrap version 3 is
+            // dispatched on the v3 name -- so answering only on v2 produces a
+            // shim that starts, binds, and then rejects every call with
+            // "service does not exist".
+            server = server.register_service(create_task(task.clone()));
+            server = server.register_service(task_v3::create_task_service_v3(task));
             server.start().await?;
 
             signal_server_started();
