@@ -102,6 +102,24 @@ fn main() {
         );
     }
 
+    // Task service v3. Wire-identical to v2 except for the proto package, and
+    // therefore the ttrpc service name (`containerd.task.v3.Task`). Shims that
+    // report bootstrap version 3 are dispatched on the v3 service name.
+    genmodule(
+        "shim_v3",
+        &["vendor/github.com/containerd/containerd/api/runtime/task/v3/shim.proto"],
+        false,
+    );
+
+    #[cfg(feature = "async")]
+    {
+        genmodule(
+            "shim_v3_async",
+            &["vendor/github.com/containerd/containerd/api/runtime/task/v3/shim.proto"],
+            true,
+        );
+    }
+
     #[cfg(feature = "sandbox")]
     {
         genmodule(

@@ -27,6 +27,7 @@ pub mod events;
 #[cfg(feature = "sandbox")]
 mod sandbox;
 pub mod shim;
+pub mod shim_v3;
 pub mod types;
 pub mod windows;
 
@@ -56,9 +57,36 @@ pub mod shim_async {
     pub use crate::shim::shim_ttrpc_async::{create_task, Task, TaskClient};
 }
 
+/// Task service v3 (`containerd.task.v3.Task`), synchronous.
+pub mod shim_v3_sync {
+    /// TTRPC client reexport for easier access.
+    pub use ttrpc::Client;
+
+    /// Shim task service.
+    pub use crate::shim_v3::shim_ttrpc::{create_task, Task, TaskClient};
+}
+
+/// Task service v3 (`containerd.task.v3.Task`), asynchronous.
+#[cfg(feature = "async")]
+pub mod shim_v3_async {
+    /// TTRPC client reexport for easier access.
+    pub use ttrpc::asynchronous::Client;
+
+    /// Shim task service.
+    pub use crate::shim_v3::shim_ttrpc_async::{create_task, Task, TaskClient};
+}
+
 /// Reexport auto-generated public data structures.
 pub mod api {
     pub use crate::shim::{empty::*, events::*, mount::*, shim::*, task::*};
+}
+
+/// Reexport auto-generated public data structures for task service v3.
+///
+/// These are distinct Rust types from those in [`api`], but encode identically
+/// on the wire.
+pub mod api_v3 {
+    pub use crate::shim_v3::{empty::*, mount::*, shim::*, task::*};
 }
 
 /// Shim bootstrap protocol: the messages containerd and shims exchange over

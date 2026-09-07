@@ -28,6 +28,25 @@ If upgrading/modification is needed, please follow the steps:
  - Re-generate the source files by building this crate, e.g. `cargo build -p containerd-shim-protos`.
  - Commit the synchronized protobuf source files and auto-generated source files, keeping them in synchronization.
 
+## Task service versions
+
+Two versions of the task service are provided. They are wire-identical: the v2
+and v3 `shim.proto` files differ only in their `package` declaration, and
+therefore in the TTRPC service name a request is dispatched on.
+
+| Service name | Messages | Sync client | Async client |
+|---|---|---|---|
+| `containerd.task.v2.Task` | [`api`] | [`TaskClient`] | [`shim_async::TaskClient`] |
+| `containerd.task.v3.Task` | [`api_v3`] | [`shim_v3_sync::TaskClient`] | [`shim_v3_async::TaskClient`] |
+
+Which one to use is determined by the `version` a shim reports during
+bootstrap: version 3 selects the v3 service, while version 2 — and the legacy
+startup protocol, where a shim writes a bare socket address to stdout — selects
+v2. Calling the wrong service name yields a TTRPC `NOT_FOUND` at runtime.
+
+Note that the message types are distinct Rust types per version even though
+they encode identically.
+
 ## Usage
 Add `containerd-shim-protos` as a dependency in your `Cargo.toml`
 
