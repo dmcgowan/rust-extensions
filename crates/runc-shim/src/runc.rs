@@ -38,14 +38,16 @@ use containerd_shim::{
     asynchronous::monitor::{monitor_subscribe, monitor_unsubscribe, Subscription},
     io_error,
     monitor::{ExitEvent, Subject, Topic},
-    mount::umount_recursive,
     other, other_error,
     protos::{
         api::ProcessInfo,
         cgroups::metrics::Metrics,
         protobuf::{CodedInputStream, Message},
     },
-    util::{asyncify, mkdir, mount_rootfs, read_file_to_str, write_options, write_runtime},
+    util::{
+        asyncify, mkdir, mount_all, read_file_to_str, umount_all, unmount_point, write_options,
+        write_runtime,
+    },
     Console, Error, ExitSignal, Result,
 };
 use log::{debug, error};
@@ -107,9 +109,13 @@ impl ContainerFactory<RuncContainer> for RuncFactory {
             PathBuf::new()
         };
 
-        for m in rootfs_vec {
-            mount_rootfs(&m, rootfs.as_path()).await?
-        }
+        // Only the last descriptor becomes the rootfs. The ones before it are
+        // dependencies -- an erofs layer an overlay uses as its lowerdir, say
+        // -- and are mounted under the bundle for later descriptors to refer
+        // to through `{{ mount N }}`. Mounting each onto the rootfs in turn,
+        // which is what this used to do, stacks them on top of one another and
+        // leaves the container rooted at the last layer alone.
+        mount_all(&rootfs_vec, bundle, rootfs.as_path()).await?;
 
         let runc = create_runc(
             runtime,
@@ -311,7 +317,13 @@ impl ProcessLifecycle<InitProcess> for RuncInitLifecycle {
         {
             return Err(runtime_error(&p.lifecycle.bundle, e, "OCI runtime delete failed").await);
         }
-        umount_recursive(Path::new(&self.bundle).join("rootfs").to_str(), 0)?;
+        // Not `umount_recursive` alone: the rootfs may be a FUSE mount, which
+        // umount(2) cannot release without privilege the mounting user may not
+        // have.
+        unmount_point(&Path::new(&self.bundle).join("rootfs"));
+        // And the dependency mounts, which live outside the rootfs and would
+        // otherwise keep their backing files busy after the container is gone.
+        umount_all(&self.bundle).await;
         self.exit_signal.signal();
         Ok(())
     }

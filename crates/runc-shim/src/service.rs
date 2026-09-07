@@ -27,11 +27,13 @@ use containerd_shim::{
     event::Event,
     io_error,
     monitor::{Subject, Topic},
-    mount::umount_recursive,
-    protos::{events::task::TaskExit, protobuf::MessageDyn, ttrpc::context::with_duration},
+    protos::{
+        api::MountCapabilities, events::task::TaskExit, protobuf::MessageDyn,
+        ttrpc::context::with_duration,
+    },
     util::{
         convert_to_timestamp, read_options, read_pid_from_file, read_runtime, read_spec, timestamp,
-        write_str_to_file,
+        umount_all, unmount_point, write_str_to_file,
     },
     Config, DeleteResponse, Error, Flags, StartOpts,
 };
@@ -64,6 +66,39 @@ impl Shim for Service {
             id: args.id.to_string(),
             namespace: args.namespace.to_string(),
         }
+    }
+
+    /// The mounts this shim realises itself, rather than having them resolved
+    /// on its behalf.
+    ///
+    /// Everything here is genuinely realised: `mount(2)` for what the kernel
+    /// will take, and a FUSE helper -- `erofsfuse`, `fuse-overlayfs` -- for
+    /// what it will not. That fallback is what lets these be claimed at all
+    /// without privilege.
+    ///
+    /// `loop` is deliberately absent. The `loop` *option* is handled where the
+    /// kernel path can use it, but a loop device needs `/dev/loop-control` and
+    /// is not something this shim can promise, so an EROFS image is mounted
+    /// from its file instead.
+    ///
+    /// The two transforms are `format`, which substitutes `{{ mount N }}`
+    /// templates against the mounts already performed, and `mkdir`, which
+    /// creates the directories an `X-containerd.mkdir.path` option names.
+    /// `mkfs` is deliberately not claimed: this shim does not create
+    /// filesystem images, and claiming it would stop containerd creating one
+    /// on its behalf, leaving a mount whose source does not exist.
+    fn mount_capabilities() -> Option<MountCapabilities> {
+        let mut capabilities = MountCapabilities::new();
+        capabilities.types = ["bind", "rbind", "overlay", "erofs", "squashfs", "tmpfs", "ext4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Both transforms containerd defines that a rootfs list actually
+        // uses. `mkfs` is deliberately absent: this shim does not create
+        // filesystem images, and claiming it would stop containerd creating
+        // one on its behalf, leaving a mount whose source does not exist.
+        capabilities.transforms = ["format", "mkdir"].iter().map(|s| s.to_string()).collect();
+        Some(capabilities)
     }
 
     async fn start_shim(&mut self, opts: StartOpts) -> containerd_shim::Result<String> {
@@ -122,8 +157,10 @@ impl Shim for Service {
         runc.delete(&self.id, Some(&DeleteOpts { force: true }))
             .await
             .unwrap_or_else(|e| warn!("failed to remove runc container: {}", e));
-        umount_recursive(bundle.join("rootfs").to_str(), 0)
-            .unwrap_or_else(|e| warn!("failed to umount recursive rootfs: {}", e));
+        unmount_point(&bundle.join("rootfs"));
+        // The dependency mounts live outside the rootfs, so a recursive
+        // unmount of the rootfs does not reach them.
+        umount_all(&bundle).await;
         let mut resp = DeleteResponse::new();
         // sigkill
         resp.set_exit_status(137);
