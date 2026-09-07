@@ -58,6 +58,8 @@ pub mod mount_other;
 pub use mount_linux as mount;
 #[cfg(not(target_os = "linux"))]
 pub use mount_other as mount;
+pub mod mount_fuse;
+pub mod mount_transform;
 mod reap;
 #[cfg(not(feature = "async"))]
 pub mod synchronous;
