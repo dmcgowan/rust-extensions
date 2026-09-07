@@ -34,6 +34,9 @@ pub use wrap::server;
 pub mod api {
     #![allow(clippy::tabs_in_doc_comments)]
     #![allow(rustdoc::invalid_rust_codeblocks)]
+    // Proto comments spell placeholders as <mount-type> and the like, which
+    // rustdoc reads as HTML.
+    #![allow(rustdoc::invalid_html_tags)]
 
     /// Generated snapshots bindings.
     pub mod snapshots {

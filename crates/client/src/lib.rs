@@ -22,6 +22,9 @@
 pub use tonic;
 
 /// Generated `containerd.types` types.
+// Proto comments spell placeholders as <mount-type> and the like, which
+// rustdoc reads as HTML.
+#[allow(rustdoc::invalid_html_tags)]
 pub mod types {
     tonic::include_proto!("containerd.types");
 

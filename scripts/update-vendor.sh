@@ -3,17 +3,20 @@
 # A simple bash script to synchronize proto files from containerd to vendor/ directories of
 # each crate.
 #
-# VERSION specified containerd release that script will download to extract protobuf files.
+# VERSION specifies the containerd ref that the script will download to extract protobuf
+# files. It may be a tag, a branch, or a commit SHA, and can be overridden from the
+# environment, e.g. `VERSION=v2.3.0 ./scripts/update-vendor.sh`.
 #
 # For each crate, the script expects a text file named `rsync.txt` in the crate's directory.
 # The file should contain a list of proto files that should be synchronized from containerd.
 
-VERSION="v2.3.0"
+VERSION="${VERSION:-main}"
 
 set -x
 
-# Download containerd source code.
-wget https://github.com/containerd/containerd/archive/refs/tags/$VERSION.tar.gz -O containerd.tar.gz
+# Download containerd source code. This archive path resolves tags, branches and
+# commit SHAs alike.
+wget https://github.com/containerd/containerd/archive/$VERSION.tar.gz -O containerd.tar.gz
 if [ $? -ne 0 ]; then
     echo "Error: Failed to download containerd source code."
     exit 1
