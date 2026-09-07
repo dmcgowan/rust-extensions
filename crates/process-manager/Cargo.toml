@@ -1,0 +1,53 @@
+[package]
+name = "containerd-process-manager"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "Start and manage containerd runtime v2 shims without a containerd daemon"
+keywords = ["containerd", "shim", "containers", "ttrpc", "runtime"]
+categories = ["api-bindings", "asynchronous"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+containerd-shim-protos = { path = "../shim-protos", version = "0.11.0", features = [
+    "async",
+] }
+log = { workspace = true, features = ["std"] }
+protobuf = { version = "3.7", default-features = false }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "sync",
+    "time",
+] }
+ttrpc = { version = "0.9", default-features = false, features = ["async"] }
+
+[build-dependencies]
+protobuf-codegen = "3.7"
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "signal", "process", "user"] }
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+async-trait.workspace = true
+containerd-oci-bundle = { path = "../oci-bundle", version = "0.1.0" }
+serde_json = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

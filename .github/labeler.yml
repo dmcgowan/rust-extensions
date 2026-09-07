@@ -41,3 +41,7 @@ T-docs:
 C-oci-bundle:
   - changed-files:
       - any-glob-to-any-file: crates/oci-bundle/**
+
+C-process-manager:
+  - changed-files:
+      - any-glob-to-any-file: crates/process-manager/**

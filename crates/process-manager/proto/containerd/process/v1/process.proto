@@ -1,0 +1,61 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+// What a managed process reports about itself.
+//
+// This is NOT an upstream containerd protocol. It is defined here, alongside
+// the process manager that reads it, as the proposal's own extension to the
+// bootstrap protocol. It lives outside `vendor/` for exactly that reason.
+//
+// A managed process may serve a protocol the manager does not speak, in which
+// case there is no RPC to answer "are you alive" or "what version are you".
+// So it says both here instead, and the manager reads it from the bootstrap
+// result.
+
+syntax = "proto3";
+
+package containerd.process.v1;
+
+// ProcessInfo is reported in BootstrapResult.extensions by a managed process.
+message ProcessInfo {
+  // The pid of the supervised process.
+  //
+  // Liveness is a pid check plus reachability of the reported address. This
+  // works for every managed process, including one whose protocol the manager
+  // does not speak and therefore cannot call.
+  uint32 pid = 1;
+
+  // The version of the process, or of whatever it fronts.
+  //
+  // A caller can assert a minimum and force a restart to upgrade, rather than
+  // failing later against a service that is too old. This is safe to act on
+  // because stopping containerd does not stop containers: runtime v2 shims are
+  // independent processes and are reattached to on restart.
+  string version = 2;
+
+  // An opaque identity for the configuration the process was started with.
+  //
+  // There is only ever one instance per id, so a caller whose requirements
+  // differ from the running instance's needs to find out rather than silently
+  // getting the wrong one.
+  string config_id = 3;
+
+  // Whether the process is ready to serve requests.
+  //
+  // Distinct from the pid being alive: a service can be started and not yet
+  // listening.
+  bool ready = 4;
+}
