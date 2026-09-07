@@ -57,7 +57,7 @@ use crate::{
     args,
     asynchronous::{monitor::monitor_notify_by_pid, publisher::RemotePublisher},
     error::{Error, Result},
-    logger, parse_sockaddr, reap, socket_address,
+    logger, parse_sockaddr, reap, socket_address_in,
     util::{asyncify, read_file_to_str, write_str_to_file},
     Config, Flags, StartOpts, TTRPC_ADDRESS,
 };
@@ -90,6 +90,16 @@ pub trait Shim {
     /// See <https://github.com/containerd/containerd/tree/master/runtime/v2#start>
     /// this is an asynchronous call
     async fn start_shim(&mut self, opts: StartOpts) -> Result<String>;
+
+    /// The mount types and transforms this shim realises itself.
+    ///
+    /// Advertised in the bootstrap result, so a caller knows which mounts to
+    /// pass through unresolved rather than realising on the shim's behalf.
+    /// `None` means "did not say", which a caller must read as "cannot" --
+    /// so the default is honest about a shim that has not been updated.
+    fn mount_capabilities() -> Option<containerd_shim_protos::api::MountCapabilities> {
+        None
+    }
 
     /// Delete shim will be called by containerd after shim shutdown to cleanup any leftovers.
     /// this is an asynchronous call
@@ -183,6 +193,11 @@ where
 
     match flags.action.as_str() {
         "start" => {
+            // Read the start-up payload exactly once, and classify it: a
+            // bootstrap caller and an older one send different things and
+            // expect different things back.
+            let boot = crate::bootstrap::Bootstrap::read(&flags)?;
+
             let args = StartOpts {
                 id: flags.id,
                 publish_binary: flags.publish_binary,
@@ -190,12 +205,15 @@ where
                 ttrpc_address,
                 namespace: flags.namespace,
                 debug: flags.debug,
+                bootstrap: boot.clone(),
             };
 
             let address = shim.start_shim(args).await?;
+            let response = boot.encode_result(&address, T::mount_capabilities())?;
+
             let mut stdout = tokio::io::stdout();
             stdout
-                .write_all(address.as_bytes())
+                .write_all(&response)
                 .await
                 .map_err(io_error!(e, "write stdout"))?;
             // containerd occasionally read an empty string without flushing the stdout
@@ -235,6 +253,7 @@ where
             let task = Box::new(shim.create_task_service(publisher).await)
                 as Box<dyn containerd_shim_protos::shim_async::Task + Send + Sync>;
             let task_service = create_task(Arc::from(task));
+
             let Some(mut server) = create_server_with_retry(&flags).await? else {
                 signal_server_started();
                 return Ok(());
@@ -305,7 +324,12 @@ impl ExitSignal {
 pub async fn spawn(opts: StartOpts, grouping: &str, vars: Vec<(&str, &str)>) -> Result<String> {
     let cmd = env::current_exe().map_err(io_error!(e, ""))?;
     let cwd = env::current_dir().map_err(io_error!(e, ""))?;
-    let address = socket_address(&opts.address, &opts.namespace, grouping);
+    let address = socket_address_in(
+        &opts.address,
+        &opts.namespace,
+        grouping,
+        opts.bootstrap.socket_dir(),
+    );
 
     // Activation pattern comes from the hcsshim: https://github.com/microsoft/hcsshim/blob/v0.10.0-rc.7/cmd/containerd-shim-runhcs-v1/serve.go#L57-L70
     // another way to do it would to create named pipe and pass it to the child process through handle inheritence but that would require duplicating
@@ -337,7 +361,7 @@ pub async fn spawn(opts: StartOpts, grouping: &str, vars: Vec<(&str, &str)>) -> 
     let mut child = command.spawn().map_err(io_error!(e, "spawn shim"))?;
 
     #[cfg(target_os = "linux")]
-    crate::cgroup::set_cgroup_and_oom_score(child.id().unwrap())?;
+    crate::cgroup::set_cgroup_and_oom_score(child.id().unwrap(), opts.bootstrap.options())?;
 
     let mut reader = child.stdout.take().unwrap();
     tokio::io::copy(&mut reader, &mut tokio::io::stderr())

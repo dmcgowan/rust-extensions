@@ -44,6 +44,8 @@ mod args;
 pub use args::{parse, Flags};
 #[cfg(feature = "async")]
 pub mod asynchronous;
+pub mod bootstrap;
+pub use bootstrap::{Bootstrap, Caller, CURRENT_SHIM_VERSION};
 pub mod cgroup;
 pub mod event;
 pub mod logger;
@@ -145,6 +147,12 @@ pub struct StartOpts {
     pub namespace: String,
 
     pub debug: bool,
+
+    /// What the caller sent at start-up.
+    ///
+    /// Carries the runc options and, for a caller speaking the bootstrap
+    /// protocol, the socket directory and log level it asked for.
+    pub bootstrap: crate::bootstrap::Bootstrap,
 }
 
 #[cfg(target_os = "linux")]
@@ -159,6 +167,25 @@ pub const SOCKET_ROOT: &str = r"\\.\pipe\containerd-containerd";
 /// Make socket path from containerd socket path, namespace and id.
 #[cfg_attr(feature = "tracing", tracing::instrument(level = "Info"))]
 pub fn socket_address(socket_path: &str, namespace: &str, id: &str) -> String {
+    socket_address_in(socket_path, namespace, id, None)
+}
+
+/// The same, in a caller-chosen directory.
+///
+/// The bootstrap protocol lets a caller name where the socket should go. It
+/// matters for an unprivileged runtime: the default is under `/run/containerd`,
+/// which an ordinary user cannot write to, and the failure is a shim that binds
+/// nothing rather than one that reports a permission problem.
+///
+/// The path is capped at ~108 bytes and 64 of them are the hash, so a long
+/// directory is refused rather than silently truncated.
+#[cfg_attr(feature = "tracing", tracing::instrument(level = "Info"))]
+pub fn socket_address_in(
+    socket_path: &str,
+    namespace: &str,
+    id: &str,
+    socket_dir: Option<&str>,
+) -> String {
     let path = PathBuf::from(socket_path)
         .join(namespace)
         .join(id)
@@ -170,7 +197,10 @@ pub fn socket_address(socket_path: &str, namespace: &str, id: &str) -> String {
         hasher.finalize()
     };
     if cfg!(unix) {
-        format!("unix://{}/s/{:x}", SOCKET_ROOT, hash)
+        match socket_dir {
+            Some(dir) => format!("unix://{}/{:x}", dir.trim_end_matches('/'), hash),
+            None => format!("unix://{}/s/{:x}", SOCKET_ROOT, hash),
+        }
     } else if cfg!(windows) {
         format!(r"\\.\pipe\containerd-shim-{:x}-pipe", hash)
     } else {

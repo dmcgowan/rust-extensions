@@ -19,7 +19,6 @@
 use std::{
     error::Error as StdError,
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -32,7 +31,6 @@ use cgroups_rs::{
 };
 use containerd_shim_protos::{
     cgroups::metrics::{CPUStat, CPUUsage, MemoryEntry, MemoryStat, Metrics, PidsStat, Throttle},
-    protobuf::{well_known_types::any::Any, Message},
     shim::oci::Options,
 };
 use oci_spec::runtime::LinuxResources;
@@ -43,24 +41,17 @@ use crate::error::{Error, Result};
 const OOM_SCORE_ADJ_MAX: i64 = 1000;
 
 #[cfg_attr(feature = "tracing", tracing::instrument(level = "Info"))]
-pub fn set_cgroup_and_oom_score(pid: u32) -> Result<()> {
+pub fn set_cgroup_and_oom_score(pid: u32, options: &Options) -> Result<()> {
     if pid == 0 {
         return Ok(());
     }
 
-    // set cgroup
-    let mut data: Vec<u8> = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut data)
-        .map_err(io_error!(e, "read stdin"))?;
-
-    if !data.is_empty() {
-        let opts =
-            Any::parse_from_bytes(&data).and_then(|any| Options::parse_from_bytes(&any.value))?;
-
-        if !opts.shim_cgroup.is_empty() {
-            add_task_to_cgroup(opts.shim_cgroup.as_str(), pid)?;
-        }
+    // The options used to be re-read from stdin here. That was already
+    // fragile -- stdin can only be drained once -- and became wrong outright
+    // with the bootstrap protocol, whose payload is not an `Any<Options>` and
+    // fails to decode. They are now read once at start-up and passed in.
+    if !options.shim_cgroup.is_empty() {
+        add_task_to_cgroup(options.shim_cgroup.as_str(), pid)?;
     }
 
     // set oom score
