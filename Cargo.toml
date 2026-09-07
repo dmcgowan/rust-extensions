@@ -2,6 +2,7 @@
 members = [
     "crates/client",
     "crates/logging",
+    "crates/oci-bundle",
     "crates/runc",
     "crates/runc-shim",
     "crates/shim",

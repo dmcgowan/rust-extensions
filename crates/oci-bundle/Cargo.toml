@@ -1,0 +1,26 @@
+[package]
+name = "containerd-oci-bundle"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "Build OCI runtime specs and mount descriptors for containerd shims"
+keywords = ["containerd", "oci", "containers", "erofs", "overlay"]
+categories = ["filesystem", "api-bindings"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+oci-spec = { workspace = true, features = ["image", "runtime"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }

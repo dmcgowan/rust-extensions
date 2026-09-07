@@ -37,3 +37,7 @@ T-CI:
 T-docs:
   - changed-files:
       - any-glob-to-any-file: "**/*.md"
+
+C-oci-bundle:
+  - changed-files:
+      - any-glob-to-any-file: crates/oci-bundle/**
