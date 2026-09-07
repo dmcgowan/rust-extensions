@@ -48,6 +48,20 @@ pub struct RemotePublisher {
     sender: mpsc::Sender<Item>,
 }
 
+/// Puts an event back on the queue after a delay.
+///
+/// Done on its own task so a slow retry does not block the receive loop.
+fn requeue(sender: mpsc::Sender<Item>, item: Item) {
+    tokio::spawn(async move {
+        // wait for few time and send for imporving the success ratio
+        tokio::time::sleep(tokio::time::Duration::from_secs(item.count as u64)).await;
+        // if channel is full and send fail ,release it after 3 seconds
+        let _ = sender
+            .send_timeout(item, tokio::time::Duration::from_secs(3))
+            .await;
+    });
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     ev: Envelope,
@@ -58,9 +72,28 @@ pub struct Item {
 impl RemotePublisher {
     /// Connect to containerd's TTRPC endpoint asynchronously.
     ///
-    /// containerd uses `/run/containerd/containerd.sock.ttrpc` by default
+    /// containerd uses `/run/containerd/containerd.sock.ttrpc` by default.
+    ///
+    /// Connecting is best effort. Publishing is already best effort once the
+    /// shim is running -- events are requeued and then dropped after
+    /// [`MAX_REQUEUE`] attempts -- and the endpoint is documented as something
+    /// a shim tolerates pointing at nothing. Failing here instead would make
+    /// an event receiver a precondition of starting a shim at all, and the
+    /// symptom is badly misleading: the shim exits before binding its socket,
+    /// so the caller sees an unreachable shim rather than a missing endpoint.
     pub async fn new(address: impl AsRef<str>) -> Result<RemotePublisher> {
-        let client = Self::connect(address.as_ref()).await?;
+        let client = match Self::connect(address.as_ref()).await {
+            Ok(client) => Some(client),
+            Err(e) => {
+                warn!(
+                    "no event receiver at {}: {:?}. Events will be dropped.",
+                    address.as_ref(),
+                    e
+                );
+                None
+            }
+        };
+
         // Init the queue channel
         let (sender, receiver) = mpsc::channel::<Item>(QUEUE_SIZE as usize);
         let rt = RemotePublisher {
@@ -73,9 +106,15 @@ impl RemotePublisher {
 
     /// Process_queue for push events
     ///
-    /// This is a loop task for dealing event tasks
-    pub async fn process_queue(&self, ttrpc_client: Client, mut receiver: mpsc::Receiver<Item>) {
-        let mut client = EventsClient::new(ttrpc_client);
+    /// `ttrpc_client` is optional because the endpoint may not have been
+    /// reachable at start-up. The loop reconnects on demand, which it already
+    /// had to do for an endpoint that goes away later.
+    pub async fn process_queue(
+        &self,
+        ttrpc_client: Option<Client>,
+        mut receiver: mpsc::Receiver<Item>,
+    ) {
+        let mut client = ttrpc_client.map(EventsClient::new);
         let sender = self.sender.clone();
         let address = self.address.clone();
         tokio::spawn(async move {
@@ -93,33 +132,37 @@ impl RemotePublisher {
                     ctx: item.ctx.clone(),
                     count: item.count + 1,
                 };
-                if let Err(e) = client.forward(new_item.ctx.clone(), &req).await {
+
+                // There may be no client at all, if nothing was listening when
+                // the shim started.
+                if client.is_none() {
+                    client = Self::connect(address.as_str())
+                        .await
+                        .map(EventsClient::new)
+                        .ok();
+                }
+                let Some(connected) = client.as_mut() else {
+                    requeue(sender.clone(), new_item);
+                    continue;
+                };
+
+                if let Err(e) = connected.forward(new_item.ctx.clone(), &req).await {
                     match e {
                         ttrpc::error::Error::RemoteClosed | ttrpc::error::Error::LocalClosed => {
                             warn!("publish fail because the server or client close {:?}", e);
                             // reconnect client
-                            if let Ok(c) = Self::connect(address.as_str()).await.map_err(|e| {
-                                debug!("reconnect the ttrpc client {:?} fail", e);
-                            }) {
-                                client = EventsClient::new(c);
-                            }
+                            client = Self::connect(address.as_str())
+                                .await
+                                .map_err(|e| debug!("reconnect the ttrpc client {:?} fail", e))
+                                .map(EventsClient::new)
+                                .ok();
                         }
                         _ => {
                             // TODO! if it is other error , May we should deal with socket file
                             error!("the client forward err is {:?}", e);
                         }
                     }
-                    let sender_ref = sender.clone();
-                    // Take a another task requeue , for no blocking the recv task
-                    tokio::spawn(async move {
-                        // wait for few time and send for imporving the success ratio
-                        tokio::time::sleep(tokio::time::Duration::from_secs(new_item.count as u64))
-                            .await;
-                        // if channel is full and send fail ,release it after 3 seconds
-                        let _ = sender_ref
-                            .send_timeout(new_item, tokio::time::Duration::from_secs(3))
-                            .await;
-                    });
+                    requeue(sender.clone(), new_item);
                 }
             }
             debug!("publisher 'process_queue' quit complete");
@@ -228,6 +271,31 @@ mod tests {
             }
             Ok(Empty::default())
         }
+    }
+
+    #[tokio::test]
+    async fn an_absent_event_receiver_is_not_fatal() {
+        // TTRPC_ADDRESS is documented as something a shim tolerates pointing
+        // at nothing, and a runtime that does not want events simply does not
+        // serve them. Failing here would make an event receiver a
+        // precondition of starting a shim, and the symptom is badly
+        // misleading: the shim exits before binding its own socket, so the
+        // caller sees an unreachable shim rather than a missing endpoint.
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = format!("{}/nothing-here", tmpdir.as_ref().to_str().unwrap());
+
+        let publisher = RemotePublisher::new(&path)
+            .await
+            .expect("a missing event receiver must not stop the shim");
+
+        // And publishing to it is accepted rather than erroring; the event is
+        // queued, retried and eventually dropped.
+        let mut event = TaskOOM::new();
+        event.set_container_id("test".to_string());
+        publisher
+            .publish(Context::default(), "/tasks/oom", "ns", Box::new(event))
+            .await
+            .expect("publishing with no receiver must not error");
     }
 
     #[tokio::test]
