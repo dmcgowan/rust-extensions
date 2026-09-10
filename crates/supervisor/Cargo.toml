@@ -1,0 +1,55 @@
+[package]
+name = "containerd-supervisor"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "Supervises containerd as a system shim, started on demand"
+keywords = ["containerd", "shim", "containers", "daemonless"]
+categories = ["api-bindings", "asynchronous"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# Named for what it does rather than for containerd's shim-binary convention.
+# That convention exists so a containerd daemon can resolve a runtime name it
+# was given; this binary is never launched by containerd -- it launches
+# containerd -- so the `containerd-shim-` prefix would convey nothing. The shim
+# manager resolves a plain binary name on PATH.
+[[bin]]
+name = "containerd-supervise-containerd"
+path = "src/main.rs"
+doc = false
+
+[features]
+docs = []
+
+[dependencies]
+containerd-client = { path = "../client", version = "0.9.0" }
+containerd-process-manager = { path = "../process-manager", version = "0.1.0" }
+log = { workspace = true, features = ["std"] }
+protobuf = { version = "3.7", default-features = false }
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "process", "signal"] }
+
+[build-dependencies]
+protobuf-codegen = "3.7"
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+tempfile.workspace = true

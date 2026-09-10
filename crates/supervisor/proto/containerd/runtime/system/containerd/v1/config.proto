@@ -1,0 +1,57 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+// Options for the containerd system shim.
+//
+// Not an upstream containerd protocol. Each system shim defines its own
+// options, which travel as a bootstrap extension in BootstrapParams.
+
+syntax = "proto3";
+
+package containerd.runtime.system.containerd.v1;
+
+// ContainerdOptions configures the containerd instance this shim supervises.
+//
+// Every field is optional; the shim fills in defaults derived from the bundle
+// so that a caller that supplies nothing still gets a working instance that
+// does not collide with a host containerd.
+message ContainerdOptions {
+  // The containerd binary. Defaults to "containerd", resolved on PATH.
+  string binary = 1;
+
+  // The gRPC socket containerd should listen on. This becomes the address
+  // reported in the BootstrapResult, which the caller connects to directly.
+  string address = 2;
+
+  // containerd's --root, its persistent state.
+  string root = 3;
+
+  // containerd's --state, its volatile state.
+  string state = 4;
+
+  // A config.toml to run with. When empty the shim writes a minimal one.
+  string config_path = 5;
+
+  // Extra arguments, appended verbatim.
+  repeated string args = 6;
+
+  // Additional environment, as KEY=VALUE.
+  repeated string env = 7;
+
+  // How long to wait for containerd to answer its Version RPC before giving
+  // up and reporting the startup as failed. Zero means the shim's default.
+  uint32 ready_timeout_secs = 8;
+}

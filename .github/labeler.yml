@@ -49,3 +49,6 @@ C-process-manager:
 C-shim-test:
   - changed-files:
       - any-glob-to-any-file: crates/shim-test/**
+C-supervisor:
+  - changed-files:
+      - any-glob-to-any-file: crates/supervisor/**

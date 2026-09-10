@@ -10,6 +10,7 @@ members = [
     "crates/shim-protos",
     "crates/shim-test",
     "crates/snapshots",
+    "crates/supervisor",
 ]
 resolver = "2"
 
