@@ -3,6 +3,7 @@ members = [
     "crates/client",
     "crates/content-store",
     "crates/ctrs",
+    "crates/erofs",
     "crates/logging",
     "crates/oci-bundle",
     "crates/process-manager",

@@ -60,3 +60,7 @@ C-ctrs:
 C-content-store:
   - changed-files:
       - any-glob-to-any-file: crates/content-store/**
+
+C-erofs:
+  - changed-files:
+      - any-glob-to-any-file: crates/erofs/**
