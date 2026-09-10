@@ -1,0 +1,238 @@
+INFOGRAPHIC BRIEF 02 — PHASE 2, THE DAEMON GOES AWAY
+Text-to-image prompt. Source of truth for the topology is the phase 2 diagram in
+proposal.md; this describes the picture, not the graph.
+
+This panel and brief 01 are a pair, and the pairing is the point: phase 2 is
+phase 1 with the daemon removed and the gap filled with Rust. Anyone seeing them
+together should be able to tell what changed without reading a word.
+
+
+CORE MESSAGE
+
+Everything that decides what a container is — its images, its content, its
+volumes, its records — lives in one ordinary process that never mounts anything.
+Everything that is actually running lives in the shim. That division is not new;
+what is new is how much simpler the deciding side has become, and that **there
+is no daemon in it anywhere**.
+
+The absence is the subject. In brief 01 there were two objects on the right and
+one of them was a daemon. Here there is one, and the space the daemon occupied
+is visibly empty.
+
+
+STYLE AND MEDIUM
+
+A clean flat-vector technical infographic in a modern software-documentation
+style. Thin, confident strokes. Generous white space. Soft rounded corners on
+every card and tile. Muted, desaturated palette. Absolutely no photorealism, no
+3D isometric blocks, no glossy gradients, no heavy drop shadows, no skeuomorphic
+server hardware. The overall feeling should be calm, engineered and legible —
+closer to a well-made architecture slide than to a marketing banner.
+
+Wide landscape, 16:9.
+
+
+CANVAS AND COMPOSITION
+
+The image splits horizontally into two bands.
+
+The upper band, roughly the top two-thirds of the frame, is the main scene. The
+lower band, the remaining third, is a comparison strip. A single hairline
+horizontal rule separates them. The strip is deliberately generous — it carries
+as much of the argument as the scene above it does, and its icons must be large
+enough to read without effort.
+
+Within the main scene, a single plain vertical rule runs from top to bottom,
+placed about two-thirds of the way across from the left. Draw it as an ordinary
+thin line, the same weight as other strokes in the image. It is a divider, not a
+barrier: it marks where responsibility changes hands, and it should not be
+dramatised.
+
+The region to the left of the rule is washed a very pale cool blue and is
+densely populated. The region to the right is washed a neutral warm sand and is
+nearly empty — one object with a lot of space around it. The imbalance is
+intentional and meaningful: almost everything in this architecture lives on the
+left.
+
+
+THE LEFT REGION — the control plane
+
+Sitting in the pale blue region is one large rounded card with a thin blue
+outline, occupying most of that region. This is one operating system process,
+and it must read as one enclosure rather than as a cluster of cooperating boxes.
+
+At the top-left corner of this card, slightly separated, one small tile with a
+soft green fill representing the command-line entry point.
+
+Below it, the card holds two clearly separated horizontal bands, each a rounded
+box with a thin outline and a faint fill, one above the other, with a short
+label at the top of each:
+
+  - The upper band holds **four** tiles with a soft filled blue background and a
+    thin blue outline. These own records and call out of the process.
+  - The lower band holds **six** tiles that are white inside with only a thin
+    blue outline. These are pure libraries: other crates use them and they call
+    nothing.
+
+The count matters and should be legible: the upper band is where the decisions
+live and the lower band is where the work lives, and there is more of the latter.
+
+The visual difference between the filled upper row and the outlined lower row
+must be immediately obvious at a glance, without reading anything. That contrast
+is carrying real meaning.
+
+Thin, light connector lines run downward from the upper band to the lower one,
+suggesting that the upper tiles call the lower ones. Keep these faint — the
+reader should sense the relationship without tracing it.
+
+
+THE DAEMON-SHAPED HOLE — draw this deliberately
+
+Immediately to the right of the blue card, in the position where brief 01 placed
+the containerd daemon and its supervisor, leave an **empty rounded rectangle
+drawn only as a thin dashed grey outline**. Nothing inside it. No fill, no icon,
+no glyph.
+
+Its size and position must clearly echo the two sand objects from brief 01, so
+anyone who has seen that panel recognises the shape of what is missing.
+Surround it with clear space, and let no arrow touch it or pass through it.
+
+This should be the second thing the eye lands on, after the blue card itself.
+
+
+THE HANDOFF
+
+A single ordinary arrow leaves the right edge of the large blue card, crosses
+the vertical rule, and lands on the object in the sand region. Medium weight,
+clean head, unremarkable. It is the only thing that crosses.
+
+Do not add a padlock, a gate, a shield, a checkpoint, a wall, or any other
+security furniture at the crossing. Nothing is being guarded here; a
+responsibility is being handed over.
+
+
+THE RIGHT REGION — the shim
+
+In the neutral sand region sits a single rounded card with a thin sand outline,
+noticeably smaller than the blue one, with generous empty space around it.
+
+The shim is opaque. Inside the card, show one small simple glyph indicating
+something running — a plain circle with a triangular play mark, or a short pulse
+line — and nothing else.
+
+Do not show what the shim does internally. No filesystem layers, no stacked
+discs, no assembly, no overlay, no mounting, no volumes, no virtual machine, no
+kernel, no namespaces. How the shim does its job is not part of this picture,
+and depicting it would misrepresent the architecture.
+
+
+THE PERIPHERY
+
+At the far-left edge of the main scene, outside the blue card, a small simple
+glyph of a person or a terminal prompt, with a short arrow into the entry-point
+tile.
+
+At the bottom-right of the main scene, outside both cards and drawn in a muted
+warm sand, two small glyphs: a simple cloud shape and a simple stacked disk or
+drum shape. Thin lines connect them back to the blue card. These sit visually
+outside everything else and read as the world beyond the process.
+
+
+THE COMPARISON STRIP
+
+Across the lower third, two stacked horizontal rows of equal height, each
+introduced by a short label on the far left. Give the icons room; this strip is
+a third of the image and should look like a deliberate second panel rather than
+a footnote.
+
+The upper row is tinted a muted, slightly desaturated grey-red and reads as the
+heavier, older way. Along it, evenly spaced, six simple icons:
+
+  1. A server rack or daemon box with a small always-on indicator.
+  2. A chain of linked discs, each hooked to the one below it.
+  3. A folder bursting open with files spilling out of it.
+  4. A tangled web of small nodes joined by many crossing threads.
+  5. A disc padlocked to a container shape, the two welded together.
+  6. A dense honeycomb of many tiny hexagons, uncountable at a glance.
+
+The lower row is tinted a muted, gentle green and reads as the lighter, newer
+way. Along it, in the same six positions so the eye can compare vertically:
+
+  1. An empty dashed outline where the server rack was — its absence is the
+     point, so this must clearly echo the shape above it.
+  2. Four separate unlinked discs, floating free of one another.
+  3. A single smooth arrow passing straight through a funnel, nothing spilling.
+  4. One clean broom sweeping a tidy line.
+  5. The same disc and container shape, now separate, with clear space between.
+  6. A sparse handful of nine hexagons, easily counted.
+
+Vertical alignment between the two rows matters more than decoration. The reader
+should be able to run their eye down any column and see one idea get simpler.
+
+
+TEXT LABELS
+
+Use only the following text, and no other words anywhere in the image. Keep the
+typography small, clean and sans-serif. If any label cannot be rendered legibly,
+omit it rather than distorting it.
+
+  "one process, no daemon" — small, at the top of the blue card
+  "control plane"          — at the top of the upper band
+  "libraries"              — at the top of the lower band
+  "runtime state"          — in the sand region, near the top
+  "no mounts here"         — small and quiet, inside the blue card, near the
+                             bottom
+  "no daemon"              — inside or beside the empty dashed outline, in grey
+  "create and run"         — along the crossing arrow
+  "containerd today"       — at the left end of the upper comparison row
+  "this proposal"          — at the left end of the lower comparison row
+
+
+COLOUR PALETTE
+
+  Cool background wash      very pale blue, near white
+  Warm background wash      neutral pale sand, near white
+  Primary stroke            medium slate blue
+  Band boxes                near-white blue fill, light blue outline
+  Filled control tiles      soft light blue fill, medium blue outline
+  Outlined library tiles    white fill, light blue outline
+  Entry point               soft mint green fill, sage green outline
+  Empty daemon outline      light grey, dashed, no fill
+  Divider rule              medium warm grey, ordinary weight
+  Shim card                 pale sand fill, muted terracotta outline
+  External glyphs           warm sand
+  Comparison row, upper     muted grey-red
+  Comparison row, lower     muted sage green
+  Text                      very dark navy, never pure black
+
+Nothing in the image should be red, amber, or otherwise read as a warning.
+
+
+WHAT MUST READ LOUDEST
+
+In descending order of visual weight:
+
+  1. The large blue card and the contrast between its filled and outlined bands.
+  2. The daemon-shaped hole beside it, and the matching empty outline in the
+     comparison strip.
+  3. The emptiness of the sand region relative to the blue one.
+  4. The single crossing arrow.
+
+The divider rule should not compete with any of these.
+
+
+DO NOT INCLUDE
+
+Do not depict anything the shim does internally: no mounting, no filesystem
+layers, no overlay, no virtual machine, no kernel, no namespaces, no
+containers being assembled. The shim is one opaque card with a running glyph.
+
+Do not dramatise the divider with a wall, a fence, a barrier, a padlock, a
+shield, a border-control metaphor, or a glow.
+
+Also avoid: photorealistic data centres or server rooms; vendor logos of any
+kind, and specifically no whale, gopher, crab, ship's wheel, or shipping
+containers as a visual metaphor; source code; terminal windows filled with text;
+JSON; file trees; paragraphs of text; isometric or 3D perspective; neon; dark
+mode; glassmorphism; lens flare; clip-art people; clouds with lightning; gears;
+lightbulbs.

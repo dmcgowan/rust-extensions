@@ -1,0 +1,159 @@
+INFOGRAPHIC BRIEF 01 — PHASE 1, SHIM MANAGEMENT
+Text-to-image prompt. Source of truth for the topology is the phase 1 diagram in
+proposal.md; this describes the picture, not the graph.
+
+
+CORE MESSAGE
+
+A new Rust layer takes over one job — running the container — and leaves
+everything else to containerd exactly as it is. The daemon is not replaced, not
+forked and not deprecated. It is used for what it is good at, started on demand
+rather than installed, and bypassed for precisely one service.
+
+
+STYLE AND MEDIUM
+
+A flat-vector technical infographic: thin strokes, generous white space, rounded
+corners, muted palette, no photorealism, no 3D, no gloss. This panel and brief
+02 are a pair and must look like siblings, because the whole point is that the
+second is the first with the daemon removed.
+
+Wide landscape, 16:9.
+
+
+CANVAS AND COMPOSITION
+
+A single scene, no comparison strip.
+
+The left two-thirds of the frame holds one large rounded card with a pale blue
+fill and a medium blue outline. This is the runtime: **one operating system
+process**. That it is a single process is the most important thing the picture
+says, so the card must read as one enclosure and never as a cluster of
+cooperating boxes.
+
+The right third holds two objects standing alone on plain white background,
+stacked vertically: an upper card with a soft green fill and green outline, and
+below it a smaller card in warm sand with a thin sand outline.
+
+The visual grammar of the whole image is this: **green means we write it, sand
+means it exists already and is reused unchanged, blue is the process that links
+it all together.** It must be readable in a fraction of a second, before any
+label is read. Do not blur the distinction with intermediate colours.
+
+
+INSIDE THE BLUE CARD
+
+At the top-left, slightly separated from everything else, one small tile with a
+soft green fill: the command-line entry point. It is the way in, and it is ours.
+
+Below it, filling most of the card, two clearly separated horizontal bands, each
+a rounded box with a thin outline and a faint fill, one above the other. A short
+label sits at the top of each band.
+
+The upper band holds two tiles with a soft blue fill and a medium blue outline.
+These own records and call out of the process — they are the parts with an API
+coming in and an API call going out. Both must be visibly the *same* kind of
+thing as each other.
+
+The lower band holds two tiles that are white inside with only a thin blue
+outline. These are pure libraries: other crates use them and they call nothing.
+
+The difference between the filled upper tiles and the outlined lower tiles must
+be obvious at a glance, without reading. That contrast is carrying the
+distinction the labels only name.
+
+Thin, light connector lines run from the entry-point tile down into both bands,
+suggesting that it links them. Keep these faint.
+
+
+THE TWO OBJECTS ON THE RIGHT
+
+The **upper card is green**, not sand, and that is deliberate: it is the
+containerd system shim, which we write. Inside it, one small glyph suggesting
+supervision — a simple bracket or a hand under a shape, nothing literal. Below
+that card and clearly beneath it, a small sand-coloured shape representing the
+daemon it starts, with a short arrow from the green card down to it labelled as
+starting it. The daemon is sand because it is existing software, unchanged.
+
+The **lower card is sand**: the container shim, existing software, driven but
+not written. Optionally draw it as a shallow stack of two or three offset cards
+rather than one, to suggest that several different shim implementations are all
+driven the same way.
+
+
+THE ARROWS THAT CROSS
+
+Three solid arrows leave the blue card and land on the right-hand objects. All
+three are the same weight and fully opaque, because all three are used.
+
+  1. From the upper band to the green system-shim card: the runtime starts and
+     stops the daemon rather than the host installing it.
+  2. From the upper band to the sand daemon shape: images and snapshots, used
+     exactly as they are.
+  3. From the upper band to the lower sand card: the container itself.
+
+And one arrow that is deliberately different: a **faded, dashed** arrow to the
+daemon shape, at about a third opacity, labelled as the one service that is not
+used. It must be immediately obvious that this connection exists in every other
+runtime and does not exist here. That single faded line is the argument of the
+whole panel.
+
+Do not draw any other dashed or faded connection anywhere, or this one stops
+meaning anything.
+
+
+TEXT LABELS
+
+Use only the following text and no other words. Small, clean, sans-serif. Omit
+any label that cannot be rendered legibly rather than distorting it.
+
+  "one process"          — small, at the top of the blue card
+  "control plane"        — at the top of the upper band
+  "libraries"            — at the top of the lower band
+  "we write this"        — small, beside the green system-shim card
+  "reused unchanged"     — small, beside the sand daemon shape
+  "images, snapshots"    — along the solid arrow to the daemon
+  "tasks — not used"     — along the faded dashed arrow, in grey
+  "started on demand"    — along the arrow into the green card
+
+
+COLOUR PALETTE
+
+  Process card              very pale blue fill, medium blue outline
+  Band boxes                near-white blue fill, light blue outline
+  Control plane tiles       soft blue fill, medium blue outline
+  Library tiles             white fill, light blue outline
+  Ours (entry point, shim)  soft mint green fill, sage green outline
+  Reused objects            warm sand fill, muted terracotta outline
+  Used connection           medium slate blue, fully opaque
+  Unused connection         light warm grey, 35 percent opacity, dashed
+  Text                      very dark navy, never pure black
+  Background                white
+
+
+WHAT MUST READ LOUDEST
+
+In descending order of visual weight:
+
+  1. The blue card reading as one process.
+  2. The pair of contrasting arrows, solid and faded, running to the same
+     daemon.
+  3. The two bands inside, and the filled-versus-outlined contrast between
+     them.
+  4. The green system-shim card sitting above the daemon it starts.
+
+
+DO NOT INCLUDE
+
+Nothing from later phases: no EROFS, no layer stacks, no content-addressed
+blobs, no volumes, no sandbox, no registry, no disks, no cloud. Phase 1 has none
+of these and showing them would misrepresent the scope.
+
+Do not draw the containerd daemon as deprecated, crossed out, greyed out
+entirely, broken, cracked, on fire, in a bin, or with a red X over the whole
+object. Only one arrow to it is disabled; the daemon itself is healthy and in
+use. This is the single most likely way to get this image wrong.
+
+Also avoid: photorealistic servers, vendor logos of any kind, whales, gophers,
+crabs, shipping containers as metaphor, source code, terminal text, 3D
+perspective, dark backgrounds, neon, gears, lightbulbs, warning triangles.
