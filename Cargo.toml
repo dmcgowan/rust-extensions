@@ -6,6 +6,7 @@ members = [
     "crates/erofs",
     "crates/logging",
     "crates/oci-bundle",
+    "crates/oci-registry",
     "crates/process-manager",
     "crates/runc",
     "crates/runc-shim",
