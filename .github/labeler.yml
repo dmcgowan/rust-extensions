@@ -52,3 +52,7 @@ C-shim-test:
 C-supervisor:
   - changed-files:
       - any-glob-to-any-file: crates/supervisor/**
+
+C-ctrs:
+  - changed-files:
+      - any-glob-to-any-file: crates/ctrs/**

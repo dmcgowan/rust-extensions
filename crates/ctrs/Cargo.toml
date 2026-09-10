@@ -1,0 +1,50 @@
+[package]
+name = "ctrs"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "A daemonless container CLI, and the worked example for the runtime crates"
+keywords = ["containerd", "containers", "cli", "daemonless"]
+categories = ["command-line-utilities"]
+publish = false
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "ctrs"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+containerd-client = { path = "../client", version = "0.9.0" }
+containerd-oci-bundle = { path = "../oci-bundle", version = "0.1.0" }
+containerd-supervisor = { path = "../supervisor", version = "0.1.0" }
+containerd-process-manager = { path = "../process-manager", version = "0.1.0" }
+containerd-shim-protos = { path = "../shim-protos", version = "0.11.0" }
+log.workspace = true
+oci-spec = { workspace = true, features = ["image", "runtime"] }
+prost.workspace = true
+prost-types.workspace = true
+protobuf = { version = "3.7", default-features = false }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = "0.11"
+simple_logger = { workspace = true, features = ["stderr"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[dev-dependencies]
+tempfile.workspace = true
