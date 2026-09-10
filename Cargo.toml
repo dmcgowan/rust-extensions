@@ -8,6 +8,7 @@ members = [
     "crates/runc-shim",
     "crates/shim",
     "crates/shim-protos",
+    "crates/shim-test",
     "crates/snapshots",
 ]
 resolver = "2"

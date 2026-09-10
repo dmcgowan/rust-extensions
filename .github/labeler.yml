@@ -45,3 +45,7 @@ C-oci-bundle:
 C-process-manager:
   - changed-files:
       - any-glob-to-any-file: crates/process-manager/**
+
+C-shim-test:
+  - changed-files:
+      - any-glob-to-any-file: crates/shim-test/**

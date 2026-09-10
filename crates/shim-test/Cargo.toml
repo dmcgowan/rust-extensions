@@ -1,0 +1,41 @@
+[package]
+name = "containerd-shim-test"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "A conformance suite for containerd runtime v2 shims"
+keywords = ["containerd", "shim", "conformance", "testing"]
+categories = ["development-tools::testing"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "containerd-shim-test"
+path = "src/main.rs"
+
+[dependencies]
+containerd-oci-bundle = { path = "../oci-bundle", version = "0.1.0" }
+containerd-process-manager = { path = "../process-manager", version = "0.1.0" }
+containerd-shim-protos = { path = "../shim-protos", version = "0.11.0", features = [
+    "async",
+] }
+protobuf = { version = "3.7", default-features = false }
+serde_json = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "rt-multi-thread",
+    "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[features]
+docs = []
