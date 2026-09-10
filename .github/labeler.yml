@@ -68,3 +68,7 @@ C-erofs:
 C-oci-registry:
   - changed-files:
       - any-glob-to-any-file: crates/oci-registry/**
+
+C-image-store:
+  - changed-files:
+      - any-glob-to-any-file: crates/image-store/**

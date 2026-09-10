@@ -4,6 +4,7 @@ members = [
     "crates/content-store",
     "crates/ctrs",
     "crates/erofs",
+    "crates/image-store",
     "crates/logging",
     "crates/oci-bundle",
     "crates/oci-registry",
