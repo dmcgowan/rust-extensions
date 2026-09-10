@@ -1,0 +1,30 @@
+[package]
+name = "containerd-content-store"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "A content addressable blob store for container images"
+keywords = ["containerd", "oci", "containers", "content", "storage"]
+categories = ["filesystem"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+hex = { version = "0.4", default-features = false, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,28 @@
+[package]
+name = "containerd-erofs"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "Build EROFS layers and ext4 volumes for container runtimes"
+keywords = ["containerd", "erofs", "containers", "ext4", "images"]
+categories = ["filesystem", "asynchronous"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+log = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt"] }
+uuid = { workspace = true, features = ["std", "v4", "v5"] }
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

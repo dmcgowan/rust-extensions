@@ -1,0 +1,40 @@
+[package]
+name = "containerd-oci-registry"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "A pull-only OCI distribution client"
+keywords = ["containerd", "oci", "containers", "registry", "distribution"]
+categories = ["api-bindings", "asynchronous"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+containerd-content-store = { path = "../content-store", version = "0.1.0" }
+futures = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+oci-spec = { workspace = true, features = ["image"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "http2",
+    "json",
+    "query",
+    "stream",
+] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

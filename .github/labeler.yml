@@ -56,3 +56,7 @@ C-supervisor:
 C-ctrs:
   - changed-files:
       - any-glob-to-any-file: crates/ctrs/**
+
+C-content-store:
+  - changed-files:
+      - any-glob-to-any-file: crates/content-store/**

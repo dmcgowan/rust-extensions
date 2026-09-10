@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/client",
+    "crates/content-store",
     "crates/ctrs",
     "crates/logging",
     "crates/oci-bundle",

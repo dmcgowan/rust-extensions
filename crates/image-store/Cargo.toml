@@ -1,0 +1,42 @@
+[package]
+name = "containerd-image-store"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "Pull OCI images and convert them to directly runnable EROFS layers"
+keywords = ["containerd", "oci", "containers", "erofs", "images"]
+categories = ["filesystem", "asynchronous"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+docs = []
+
+[dependencies]
+async-compression = { version = "0.4", default-features = false, features = [
+    "gzip",
+    "tokio",
+    "zstd",
+] }
+containerd-content-store = { path = "../content-store", version = "0.1.0" }
+containerd-erofs = { path = "../erofs", version = "0.1.0" }
+containerd-oci-registry = { path = "../oci-registry", version = "0.1.0" }
+log = { workspace = true, features = ["std"] }
+oci-spec = { workspace = true, features = ["image"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+
+[package.metadata.docs.rs]
+features = ["docs"]
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "pull"
+path = "examples/pull.rs"
