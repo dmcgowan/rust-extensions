@@ -67,10 +67,10 @@ blob from it when the blob is deleted.
 ## Running the store
 
 The crate's binary, `containerd-content`, serves a store with its blobs in
-containerd's local layout under `<root>/blobs`:
+containerd's local layout under `<state>/root/blobs`:
 
 ```bash
-cargo run -p containerd-content -- /run/mycontent.sock /var/lib/mycontent
+cargo run -p containerd-content -- --address /run/mycontent.sock --state /var/lib/mycontent
 ```
 
 The design of the store is in [docs/design.md](docs/design.md).

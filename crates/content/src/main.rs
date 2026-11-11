@@ -17,10 +17,10 @@
 //! Serves a content store to containerd as a proxy plugin.
 //!
 //! ```text
-//! containerd-content <socket> <root>
+//! containerd-content --address <socket> --state <dir>
 //! ```
 //!
-//! Blobs are stored in containerd's local layout under `<root>/blobs`, which
+//! Blobs are stored in containerd's local layout under `<dir>/root/blobs`, which
 //! containerd can read directly when configured with `exports.blobs`. Ingests
 //! are kept in memory and can be resumed until the process exits.
 
@@ -58,10 +58,10 @@ struct Blobs {
 }
 
 impl Blobs {
-    async fn open(root: &Path) -> std::io::Result<Self> {
+    async fn open(state: &Path) -> std::io::Result<Self> {
         let blobs = Blobs {
-            root: root.join("blobs"),
-            staging: root.join("staging"),
+            root: state.join("root").join("blobs"),
+            staging: state.join("staging"),
             next: Arc::default(),
         };
         tokio::fs::create_dir_all(blobs.root.join("sha256")).await?;
@@ -430,6 +430,24 @@ impl ContentStore for Store {
     }
 }
 
+/// Parses `--address <socket> --state <dir>`.
+fn parse_args() -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    let usage = "usage: containerd-content --address <socket> --state <dir>";
+    let (mut address, mut state) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--address" => address = args.next(),
+            "--state" => state = args.next().map(PathBuf::from),
+            _ => return Err(usage.into()),
+        }
+    }
+    match (address, state) {
+        (Some(address), Some(state)) => Ok((address, state)),
+        _ => Err(usage.into()),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -440,13 +458,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_level(log::LevelFilter::Info)
         .init()?;
 
-    let mut args = std::env::args().skip(1);
-    let (Some(socket), Some(root)) = (args.next(), args.next()) else {
-        return Err("usage: containerd-content <socket> <root>".into());
-    };
-    let root = PathBuf::from(root);
+    let (socket, state) = parse_args()?;
     let store = Arc::new(Store {
-        blobs: Blobs::open(&root).await?,
+        blobs: Blobs::open(&state).await?,
         ingests: Ingests::default(),
     });
 

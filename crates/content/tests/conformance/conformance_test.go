@@ -1,0 +1,181 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+// Package conformance runs containerd's content store test suite against
+// containerd-content, through containerd's content proxy.
+//
+// CONTENT_PLUGIN names the binary. It is started for every test case as
+// `<binary> --address <socket> --state <dir>`.
+package conformance
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/content/testsuite"
+	"github.com/containerd/containerd/v2/core/metadata"
+	"github.com/containerd/containerd/v2/defaults"
+	"github.com/containerd/containerd/v2/pkg/labels"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	bolt "go.etcd.io/bbolt"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+// plugin starts the binary for one test case. The returned function stops
+// it.
+type plugin func(root string) (address string, blobs string, stop func(), err error)
+
+// start runs CONTENT_PLUGIN with its state under root and serves the root
+// endpoint.
+func start(root string) (string, string, func(), error) {
+	state := filepath.Join(root, "state")
+	address := filepath.Join(root, "content.sock")
+	cmd := exec.Command(os.Getenv("CONTENT_PLUGIN"), "--address", address, "--state", state)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return "", "", nil, err
+	}
+	stop := func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}
+	if err := waitForSocket(address); err != nil {
+		stop()
+		return "", "", nil, err
+	}
+	return address, filepath.Join(state, "root", "blobs"), stop, nil
+}
+
+func waitForSocket(address string) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(address); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s was not created", address)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// connect starts the plugin and returns containerd's proxy store for it.
+func connect(p plugin, root string, localBlobs bool) (content.Store, func() error, error) {
+	address, blobs, stop, err := p(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := grpc.NewClient("unix://"+address,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(defaults.DefaultMaxRecvMsgSize),
+			grpc.MaxCallSendMsgSize(defaults.DefaultMaxSendMsgSize),
+		))
+	if err != nil {
+		stop()
+		return nil, nil, err
+	}
+	if !localBlobs {
+		blobs = ""
+	}
+	return newProxy(conn, blobs), func() error {
+		conn.Close()
+		stop()
+		return nil
+	}, nil
+}
+
+func proxyStore(p plugin, localBlobs bool) testsuite.StoreInitFn {
+	return func(ctx context.Context, root string) (context.Context, content.Store, func() error, error) {
+		cs, done, err := connect(p, root, localBlobs)
+		return ctx, cs, done, err
+	}
+}
+
+// metadataStore puts containerd's metadata store in front of the plugin, as
+// containerd does when the plugin replaces the built-in content store.
+func metadataStore(p plugin, localBlobs bool, opts ...metadata.DBOpt) testsuite.StoreInitFn {
+	return func(ctx context.Context, root string) (context.Context, content.Store, func() error, error) {
+		cs, done, err := connect(p, root, localBlobs)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		db, err := bolt.Open(filepath.Join(root, "metadata.db"), 0o660, nil)
+		if err != nil {
+			done()
+			return nil, nil, nil, err
+		}
+		var count atomic.Uint64
+		name := testsuite.Name(ctx)
+		ctx = testsuite.SetContextWrapper(ctx, func(ctx context.Context, sharedNS bool) (context.Context, func(context.Context) error, error) {
+			ctx2 := namespaces.WithNamespace(ctx, fmt.Sprintf("%s-n%d", name, count.Add(1)))
+			if sharedNS {
+				if err := db.Update(func(tx *bolt.Tx) error {
+					ns, err := namespaces.NamespaceRequired(ctx2)
+					if err != nil {
+						return err
+					}
+					return metadata.NewNamespaceStore(tx).SetLabel(ctx2, ns, labels.LabelSharedNamespace, "true")
+				}); err != nil {
+					return nil, nil, err
+				}
+			}
+			return ctx2, func(context.Context) error { return nil }, nil
+		})
+		return ctx, metadata.NewDB(db, cs, nil, opts...).ContentStore(), func() error {
+			db.Close()
+			return done()
+		}, nil
+	}
+}
+
+func requirePlugin(t *testing.T) {
+	if os.Getenv("CONTENT_PLUGIN") == "" {
+		t.Skip("CONTENT_PLUGIN is not set")
+	}
+}
+
+// suites runs every suite against the plugin p, directly and behind
+// containerd's metadata store.
+func suites(t *testing.T, p plugin) {
+	for _, local := range localBlobsVariants {
+		t.Run(fmt.Sprintf("LocalBlobs=%v", local), func(t *testing.T) {
+			t.Run("Proxy", func(t *testing.T) {
+				testsuite.ContentSuite(t, "proxy", proxyStore(p, local))
+			})
+			t.Run("Metadata", func(t *testing.T) {
+				testsuite.ContentSuite(t, "metadata", metadataStore(p, local))
+				testsuite.ContentCrossNSSharedSuite(t, "metadata", metadataStore(p, local))
+				testsuite.ContentCrossNSIsolatedSuite(t, "metadata", metadataStore(p, local, metadata.WithPolicyIsolated))
+				testsuite.ContentSharedNSIsolatedSuite(t, "metadata", metadataStore(p, local, metadata.WithPolicyIsolated))
+			})
+		})
+	}
+}
+
+func TestRootEndpoint(t *testing.T) {
+	requirePlugin(t)
+	suites(t, start)
+}

@@ -132,6 +132,36 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  content-conformance:
+    name: Content Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    strategy:
+      matrix:
+        containerd: [v2.1.9, v2.2.6, v2.3.7, v2.4.2]
+
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/install-protobuf.sh
+        shell: bash
+
+      - name: Checkout containerd
+        uses: actions/checkout@v7
+        with:
+          repository: containerd/containerd
+          path: src/github.com/containerd/containerd
+          ref: ${{ matrix.containerd }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: crates/content/tests/conformance/go.mod
+
+      - name: Conformance
+        env:
+          CONTAINERD_SRC: ${{ github.workspace }}/src/github.com/containerd/containerd
+        run: cargo test -p containerd-content --test conformance -- --nocapture
+
   linux-integration:
     name: Linux Integration
     runs-on: ${{ matrix.os }}
