@@ -49,12 +49,14 @@ use nix::fcntl::{Flock, FlockArg};
 
 pub mod error;
 mod fsutil;
+mod gc;
 mod index;
 mod ingest;
 mod locks;
 pub mod tree;
 
 pub use error::{Error, Result};
+pub use gc::{Freed, GcConfig};
 pub use index::HolderUsage;
 pub use ingest::{IngestStatus, IngestWriter};
 pub use tree::{EndpointRecord, EndpointSpec, Node, Policy, Tree};
@@ -91,6 +93,7 @@ pub struct Config {
     pub root_policy: Policy,
     /// How deep endpoints may be nested below the root.
     pub max_depth: usize,
+    pub gc: GcConfig,
 }
 
 impl Config {
@@ -99,6 +102,7 @@ impl Config {
             state: state.into(),
             root_policy: Policy::Shared,
             max_depth: 8,
+            gc: GcConfig::default(),
         }
     }
 }
@@ -133,6 +137,8 @@ struct Inner {
     index_trusted: AtomicBool,
     digest_locks: DigestLocks,
     ingest_locks: IngestLocks,
+    pending: Arc<gc::Pending>,
+    gc: GcConfig,
     trash_seq: AtomicU64,
     _lock: Flock<fs::File>,
 }
@@ -193,6 +199,8 @@ impl Store {
                 index_trusted: AtomicBool::new(true),
                 digest_locks: DigestLocks::new(),
                 ingest_locks: IngestLocks::default(),
+                pending: Arc::default(),
+                gc: config.gc.clone(),
                 trash_seq: AtomicU64::new(0),
                 _lock: lock,
             }),
@@ -207,6 +215,7 @@ impl Store {
             store.rebuild()?;
         }
         store.start_checkpoints();
+        store.start_drainer();
         Ok(store)
     }
 
@@ -517,22 +526,45 @@ impl Store {
         Ok((file, len))
     }
 
-    /// Removes a blob from `holder`, and deletes the blob when no holder
-    /// links it any more.
+    /// Removes a blob from `holder`. The blob is removed from the store by
+    /// the next cleanup once no holder links it.
     pub fn delete(&self, holder: &Holder, digest: &Digest) -> Result<()> {
+        // Deleted content must not come back after a restart.
+        self.unlink(holder, digest, true).map(|_| ())
+    }
+
+    /// Removes `holder`'s link to `digest`, syncing the directory when
+    /// `sync` is set, and queues the blob when it lost its last holder.
+    /// Returns whether it did.
+    fn unlink(&self, holder: &Holder, digest: &Digest, sync: bool) -> Result<bool> {
         let view = holder.blob_path(digest);
-        let global = self.global_path(digest);
         let _stripe = self.inner.digest_locks.lock(digest);
         fs::remove_file(&view).map_err(|e| Error::io_or_not_found(&view, digest, e))?;
-        // Deleted content must not come back after a restart.
-        fsutil::sync_dir(view.parent().unwrap())?;
-        self.record(self.inner.index.unlink(holder.id, digest));
-        match fs::metadata(&global) {
-            Ok(meta) if meta.nlink() == 1 => fs::remove_file(&global).at(&global),
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io(&global, e)),
+        if sync {
+            fsutil::sync_dir(view.parent().unwrap())?;
         }
+        let remaining = match self.inner.index.unlink(holder.id, digest) {
+            Ok(remaining) => remaining,
+            Err(e) => {
+                self.record::<()>(Err(e));
+                None
+            }
+        };
+        let unheld = match remaining {
+            Some(n) if self.index_trusted() => n == 0,
+            _ => {
+                let global = self.global_path(digest);
+                match fs::metadata(&global) {
+                    Ok(meta) => meta.nlink() == 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(Error::io(&global, e)),
+                }
+            }
+        };
+        if unheld {
+            self.inner.pending.blob(digest.clone());
+        }
+        Ok(unheld)
     }
 
     /// Opens or resumes the ingest `ref` of `holder`.
@@ -595,7 +627,8 @@ impl Store {
             .map_err(|e| Error::io_or_not_found(&dir, format!("ingest {}", r#ref), e))?;
         // An aborted ingest must not come back after a restart.
         fsutil::sync_dir(dir.parent().unwrap())?;
-        fsutil::remove_tree(&trash)
+        self.inner.pending.trash(trash);
+        Ok(())
     }
 
     fn trash_path(&self) -> PathBuf {
@@ -617,6 +650,11 @@ impl Store {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.pending.close();
+        // Pending removals are kept in memory only.
+        if let Err(e) = self.cleanup() {
+            log::warn!("removing deleted content at shutdown failed: {e}");
+        }
         if !self.index_trusted.load(Ordering::Relaxed) {
             // Left unclean, so the next start rebuilds it.
             return;

@@ -14,7 +14,7 @@
    limitations under the License.
 */
 
-use std::os::unix::fs::MetadataExt;
+use std::{os::unix::fs::MetadataExt, time::Duration};
 
 use super::*;
 
@@ -161,6 +161,7 @@ fn deletes_and_removes_unheld_blobs() {
     let digest = write(&store, &root, "a", b"x").unwrap();
     store.delete(&root, &digest).unwrap();
     assert!(store.info(&root, &digest).unwrap_err().is_not_found());
+    store.cleanup().unwrap();
     assert!(!store.global_path(&digest).exists());
     assert!(store.delete(&root, &digest).unwrap_err().is_not_found());
 }
@@ -323,6 +324,7 @@ fn deleting_from_one_endpoint_keeps_it_for_others() {
         .is_not_found());
     f.store.info(&f.p, &digest).unwrap();
     f.store.delete(&f.p, &digest).unwrap();
+    f.store.cleanup().unwrap();
     assert!(!f.store.global_path(&digest).exists());
 }
 
@@ -513,4 +515,138 @@ fn startup_removes_blobs_no_holder_links() {
     assert!(orphan.exists());
     let _store = open(&dir);
     assert!(!orphan.exists());
+}
+
+#[test]
+fn deletes_are_released_by_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let digest = write(&store, &root, "a", b"deferred").unwrap();
+    store.delete(&root, &digest).unwrap();
+    // Gone from the view at once, still stored until cleanup.
+    assert!(store.info(&root, &digest).unwrap_err().is_not_found());
+    assert!(store.global_path(&digest).exists());
+    let freed = store.cleanup().unwrap();
+    assert_eq!(freed.blobs, vec![(digest.clone(), 8)]);
+    assert!(!store.global_path(&digest).exists());
+}
+
+#[test]
+fn content_linked_again_survives_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let digest = write(&store, &root, "a", b"again").unwrap();
+    store.delete(&root, &digest).unwrap();
+    // Committed again before the cleanup, as new content: the stored blob
+    // is reused, and the commit does not report it as existing.
+    assert_eq!(write(&store, &root, "b", b"again").unwrap(), digest);
+    assert!(store.cleanup().unwrap().blobs.is_empty());
+    store.info(&root, &digest).unwrap();
+}
+
+#[test]
+fn aborts_are_released_by_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let mut w = store.writer(&root, "r", None, None).unwrap();
+    w.write(b"abc").unwrap();
+    drop(w);
+    store.abort(&root, "r").unwrap();
+    let trash = dir.path().join("state/trash");
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+    assert_eq!(store.cleanup().unwrap().trash, 1);
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+    // The ref can be used again.
+    write(&store, &root, "r", b"new").unwrap();
+}
+
+#[test]
+fn the_drainer_releases_without_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(dir.path().join("state"));
+    config.gc.debounce = Duration::from_millis(20);
+    config.gc.max_delay = Duration::from_millis(100);
+    let store = Store::open(config).unwrap();
+    let root = store.root();
+    let digest = write(&store, &root, "a", b"drained").unwrap();
+    store.delete(&root, &digest).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.global_path(&digest).exists() {
+        assert!(std::time::Instant::now() < deadline, "drainer did not run");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(store.inner.pending.len(), 0);
+}
+
+#[test]
+fn shutdown_releases_pending_removals() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = {
+        let store = open(&dir);
+        let root = store.root();
+        let digest = write(&store, &root, "a", b"shutdown").unwrap();
+        store.delete(&root, &digest).unwrap();
+        store.global_path(&digest)
+    };
+    assert!(!global.exists());
+}
+
+#[test]
+fn expires_idle_ingests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(dir.path().join("state"));
+    config.gc.ingest_expiry = Duration::ZERO;
+    let store = Store::open(config).unwrap();
+    let root = store.root();
+    let open_writer = store.writer(&root, "open", None, None).unwrap();
+    drop(store.writer(&root, "idle", None, None).unwrap());
+    assert_eq!(store.expire_ingests().unwrap(), 1);
+    assert_eq!(store.statuses(&root).unwrap()[0].r#ref, "open");
+    drop(open_writer);
+}
+
+#[test]
+fn tears_down_a_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let shared = write(&f.store, &f.c1, "a", b"shared").unwrap();
+    f.store.info(&f.p, &shared).unwrap();
+    let only_c1 = write(&f.store, &f.c1, "b", b"c1 only").unwrap();
+    let only_g = write(&f.store, &f.g, "c", b"g").unwrap();
+    let mut w = f.store.writer(&f.g, "ingest", None, None).unwrap();
+    w.write(b"partial").unwrap();
+    drop(w);
+
+    let expected =
+        f.store.usage(f.c1.id).unwrap().exclusive + f.store.usage(f.g.id).unwrap().exclusive;
+    let freed = f.store.remove_endpoint(f.c1.id).unwrap();
+    assert_eq!(freed, expected);
+    assert_eq!(freed, 8);
+    assert!(!f.c1.dir.exists());
+    f.store.with_tree(|tree| {
+        assert!(tree.get(f.c1.id).is_err());
+        assert!(tree.get(f.g.id).is_err());
+        assert!(tree.resolve(ROOT, &["p".into(), "c1".into()]).is_err());
+    });
+    let released = f.store.cleanup().unwrap();
+    assert_eq!(released.bytes(), 8);
+    assert!(!f.store.global_path(&only_c1).exists());
+    assert!(!f.store.global_path(&only_g).exists());
+    // Still held by p.
+    f.store.info(&f.p, &shared).unwrap();
+    assert_eq!(nlink(&f.store, &shared), 2);
+    assert!(f.store.usage(f.c1.id).unwrap() == HolderUsage::default());
+}
+
+#[test]
+fn the_root_endpoint_cannot_be_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    assert!(matches!(
+        store.remove_endpoint(ROOT),
+        Err(Error::InvalidArgument(_))
+    ));
 }

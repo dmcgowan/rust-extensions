@@ -69,6 +69,13 @@ impl IngestLocks {
             key,
         })
     }
+
+    pub(crate) fn is_locked(&self, holder: HolderId, r#ref: &str) -> bool {
+        self.held
+            .lock()
+            .unwrap()
+            .contains(&(holder, r#ref.to_string()))
+    }
 }
 
 /// Releases the ingest lock when dropped.

@@ -216,6 +216,14 @@ impl Index {
         self.write(Durability::None, |txn| unlink_in(txn, holder, &d))
     }
 
+    /// Forgets a holder which no longer links anything.
+    pub(crate) fn remove_holder(&self, holder: HolderId) -> Result<()> {
+        self.write(Durability::None, |txn| {
+            txn.open_table(HOLDERS)?.remove(holder)?;
+            Ok(())
+        })
+    }
+
     /// Returns the holding of `digest` by `holder`.
     pub(crate) fn held(&self, holder: HolderId, digest: &Digest) -> Result<Option<Held>> {
         let d = raw(digest);

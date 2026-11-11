@@ -209,6 +209,10 @@ impl ContentStore for Endpoint {
         self.run(move |store, holder| store.abort(holder, &r#ref))
             .await
     }
+
+    async fn cleanup(&self) -> Result<()> {
+        self.run(|store, _| store.cleanup().map(|_| ())).await
+    }
 }
 
 /// Writes one ingest of an endpoint.
