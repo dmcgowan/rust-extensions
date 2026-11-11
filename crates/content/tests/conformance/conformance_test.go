@@ -179,3 +179,61 @@ func TestRootEndpoint(t *testing.T) {
 	requirePlugin(t)
 	suites(t, start)
 }
+
+// startChild serves the root endpoint and creates a child of it through the
+// Admin API, returning the child.
+func startChild(root string) (string, string, func(), error) {
+	rootAddress, _, stop, err := start(root)
+	if err != nil {
+		return "", "", nil, err
+	}
+	address := filepath.Join(root, "child.sock")
+	if err := createEndpoint(rootAddress, "child", address); err != nil {
+		stop()
+		return "", "", nil, err
+	}
+	return address, filepath.Join(root, "state", "root", "endpoints", "child", "blobs"), stop, nil
+}
+
+func TestChildEndpoint(t *testing.T) {
+	requirePlugin(t)
+	suites(t, startChild)
+}
+
+// rawCodec passes encoded messages through, so the harness needs no
+// generated bindings for the Admin API.
+type rawCodec struct{}
+
+func (rawCodec) Marshal(v any) ([]byte, error) { return *v.(*[]byte), nil }
+
+func (rawCodec) Unmarshal(data []byte, v any) error {
+	*v.(*[]byte) = append([]byte(nil), data...)
+	return nil
+}
+
+func (rawCodec) Name() string { return "proto" }
+
+// field encodes a length-delimited protobuf field.
+func field(num int, value string) []byte {
+	out := []byte{byte(num<<3 | 2)}
+	n := len(value)
+	for n >= 0x80 {
+		out = append(out, byte(n)|0x80)
+		n >>= 7
+	}
+	out = append(out, byte(n))
+	return append(out, value...)
+}
+
+// createEndpoint calls Admin.CreateEndpoint{path, address} on the root
+// endpoint.
+func createEndpoint(rootAddress, path, address string) error {
+	conn, err := grpc.NewClient("unix://"+rootAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	req := append(field(1, path), field(4, address)...)
+	var resp []byte
+	return conn.Invoke(context.Background(), "/containerd.contentstore.admin.v1.Admin/CreateEndpoint", &req, &resp, grpc.ForceCodec(rawCodec{}))
+}

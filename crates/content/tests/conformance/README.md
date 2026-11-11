@@ -2,7 +2,8 @@
 
 Runs containerd's content store test suite (`core/content/testsuite`)
 against `containerd-content`, through containerd's content proxy. Each suite
-runs against the store directly and behind containerd's metadata store, as
+runs against the root endpoint and against a child endpoint created through
+the Admin API, both directly and behind containerd's metadata store, as
 containerd runs it when the plugin replaces its built-in content store.
 
 `cargo test -p containerd-content --test conformance` runs it when `go` is

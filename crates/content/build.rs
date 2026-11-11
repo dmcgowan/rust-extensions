@@ -15,7 +15,11 @@
 */
 
 fn main() {
-    let includes = &["vendor/github.com/containerd/containerd/api/", "vendor/"];
+    let includes = &[
+        "vendor/github.com/containerd/containerd/api/",
+        "vendor/",
+        "proto/",
+    ];
 
     let mut config = tonic_prost_build::Config::new();
     // Tab-indented `filters[0]` in proto comments becomes a Markdown code block
@@ -34,4 +38,9 @@ fn main() {
         .build_server(true)
         .compile_with_config(config, &["services/content/v1/content.proto"], includes)
         .expect("Failed to generate GRPC bindings");
+
+    tonic_prost_build::configure()
+        .build_server(true)
+        .compile_protos(&["contentstore/admin/v1/admin.proto"], includes)
+        .expect("Failed to generate admin bindings");
 }

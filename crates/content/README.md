@@ -66,11 +66,17 @@ blob from it when the blob is deleted.
 
 ## Running the store
 
-The crate's binary, `containerd-content`, serves a store with its blobs in
-containerd's local layout under `<state>/root/blobs`:
+The crate's binary, `containerd-content`, serves a store from a state
+directory. Its root endpoint listens on `--address` and serves the Admin
+API, through which further endpoints are created, each on its own socket
+and with its own view of the content:
 
 ```bash
 cargo run -p containerd-content -- --address /run/mycontent.sock --state /var/lib/mycontent
 ```
+
+The root endpoint's blobs are in containerd's local layout under
+`<state>/root/blobs`; `Admin.GetEndpoint` returns the blobs directory of any
+endpoint, for `exports.blobs`. `containerd-content --help` lists every flag.
 
 The design of the store is in [docs/design.md](docs/design.md).

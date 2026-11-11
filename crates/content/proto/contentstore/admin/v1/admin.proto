@@ -1,0 +1,137 @@
+/*
+   Copyright The containerd Authors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+syntax = "proto3";
+
+package containerd.contentstore.admin.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Admin manages the endpoints of a containerd-content store. It is served on
+// an endpoint's socket alongside the content services, and every path is
+// relative to that endpoint, so an endpoint only manages its own subtree.
+service Admin {
+  // Creates an endpoint in the caller's subtree.
+  rpc CreateEndpoint(CreateEndpointRequest) returns (Endpoint);
+  // Tears down an endpoint and everything below it, deepest first.
+  rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
+  rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
+  // Changes the limits of an endpoint in the caller's subtree.
+  rpc UpdateEndpoint(UpdateEndpointRequest) returns (Endpoint);
+  // Lists the caller's subtree, or part of it.
+  rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
+  rpc Usage(UsageRequest) returns (UsageResponse);
+}
+
+enum Policy {
+  POLICY_SHARED = 0;
+  POLICY_ISOLATED = 1;
+}
+
+message CreateEndpointRequest {
+  // Path relative to the caller, for example "c1" or "c1/g". Every parent
+  // must already exist, and the path must name a strict descendant.
+  string path = 1;
+  Policy policy = 2;
+  // Serve the Admin API on the new endpoint, scoped to its subtree.
+  bool admin = 3;
+  // Socket path. Empty picks a path under the daemon's run directory.
+  string address = 4;
+  // Socket file mode, owner and group. 0 means the daemon default.
+  uint32 mode = 5;
+  uint32 uid = 6;
+  uint32 gid = 7;
+  map<string, string> labels = 8;
+  // Size limit for the new endpoint's subtree in bytes, 0 for none.
+  uint64 limit_bytes = 9;
+  // Limit on open ingests in the new endpoint's subtree. Unset uses the
+  // daemon default; 0 means no limit.
+  optional uint64 limit_ingests = 10;
+}
+
+message Endpoint {
+  // Path relative to the caller.
+  string path = 1;
+  Policy policy = 2;
+  bool admin = 3;
+  string address = 4;
+  // Use as containerd's proxy_plugins.<name>.exports.blobs.
+  string blobs = 5;
+  map<string, string> labels = 6;
+  google.protobuf.Timestamp created_at = 7;
+  uint64 limit_bytes = 8;
+  uint64 limit_ingests = 9;
+}
+
+message UpdateEndpointRequest {
+  // Must name a strict descendant of the caller.
+  string path = 1;
+  // Unset fields are left unchanged; 0 removes the limit.
+  optional uint64 limit_bytes = 2;
+  optional uint64 limit_ingests = 3;
+}
+
+message DeleteEndpointRequest {
+  string path = 1;
+  // Return after the logical removal and leave physical removal to the drainer.
+  bool async = 2;
+}
+
+message DeleteEndpointResponse {
+  uint64 freed_bytes = 1;
+}
+
+message GetEndpointRequest {
+  string path = 1;
+}
+
+message ListEndpointsRequest {
+  // Subtree to list, relative to the caller. Empty lists the whole subtree.
+  string path = 1;
+}
+
+message ListEndpointsResponse {
+  repeated Endpoint endpoints = 1;
+}
+
+message UsageRequest {
+  // Relative to the caller. Empty means the caller itself.
+  string path = 1;
+  // Also add up the endpoint's subtree.
+  bool subtree = 2;
+}
+
+message UsageResponse {
+  uint64 blobs = 1;
+  // Size of everything the endpoint links.
+  uint64 held_bytes = 2;
+  // What tearing the endpoint down would free.
+  uint64 exclusive_bytes = 3;
+  uint64 shared_bytes = 4;
+  uint64 ingest_bytes = 5;
+  // Unlinked but still open. Freed when the last descriptor closes. Not
+  // tracked yet, always 0.
+  uint64 pending_close_bytes = 6;
+  // Size accounting for the endpoint's subtree, independent of the subtree
+  // flag above.
+  uint64 limit_bytes = 7;
+  uint64 subtree_used_bytes = 8;
+  // What the subtree can still add: the minimum of limit - subtree_used
+  // over the path to the daemon's root, and the free-space floor.
+  uint64 available_bytes = 9;
+  uint64 limit_ingests = 10;
+  uint64 subtree_ingests = 11;
+}

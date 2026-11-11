@@ -25,7 +25,11 @@ pub use bytes::Bytes;
 use futures::Stream;
 pub use tonic;
 
+#[cfg(unix)]
+pub mod admin;
 mod convert;
+#[cfg(unix)]
+pub mod daemon;
 mod digest;
 #[cfg(unix)]
 pub mod endpoint;
@@ -46,6 +50,13 @@ pub mod api {
     pub mod content {
         pub mod v1 {
             tonic::include_proto!("containerd.services.content.v1");
+        }
+    }
+
+    /// Generated bindings of the store's Admin service.
+    pub mod admin {
+        pub mod v1 {
+            tonic::include_proto!("containerd.contentstore.admin.v1");
         }
     }
 }
