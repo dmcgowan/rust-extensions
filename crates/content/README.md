@@ -1,0 +1,76 @@
+# A shared content store for containerd
+
+[![Crates.io](https://img.shields.io/crates/v/containerd-content)](https://crates.io/crates/containerd-content)
+[![docs.rs](https://img.shields.io/docsrs/containerd-content)](https://docs.rs/containerd-content/latest/containerd_content/)
+[![Crates.io](https://img.shields.io/crates/l/containerd-content)](https://github.com/containerd/rust-extensions/blob/main/LICENSE)
+[![CI](https://github.com/containerd/rust-extensions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/containerd/rust-extensions/actions/workflows/ci.yml)
+
+`containerd-content` is a content store served to containerd as a proxy
+plugin, and the bindings it is built on. Implement the `ContentStore` and
+`ContentWriter` traits, and the crate serves containerd's content service on
+top of them: the write state machine, read chunking, list batching and
+protobuf conversion.
+
+## Build requirements
+
+`protoc` must be installed to build this crate because the gRPC bindings are
+generated in `build.rs`.
+
+## Serving a store
+
+```rust,no_run
+# use std::sync::Arc;
+# async fn run<S: containerd_content::ContentStore>(store: S) -> Result<(), Box<dyn std::error::Error>> {
+let store = Arc::new(store);
+let listener = tokio::net::UnixListener::bind("/run/mycontent.sock")?;
+containerd_content::tonic::transport::Server::builder()
+    .add_service(containerd_content::server(store))
+    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+    .await?;
+# Ok(())
+# }
+```
+
+`server` raises the message size limits to `MAX_MESSAGE_SIZE`, matching
+containerd's proxy client, which writes content in chunks of up to 8 MiB.
+
+`ContentStore::cleanup` serves the content service's `Cleanup`, which
+containerd calls at the end of garbage collection. A store which defers
+releasing the resources of deleted content releases them there, and
+synchronous image deletes then return once the space is freed. A containerd
+without `Cleanup` in its content service does not call it.
+
+## Configuring containerd
+
+containerd's metadata store uses a single content store, so the proxy plugin
+replaces the built-in one:
+
+```toml
+version = 3
+
+disabled_plugins = ["io.containerd.content.v1.content"]
+
+[proxy_plugins]
+  [proxy_plugins.mycontent]
+    type = "content"
+    address = "/run/mycontent.sock"
+    [proxy_plugins.mycontent.exports]
+      blobs = "/var/lib/mycontent/blobs"
+```
+
+`exports.blobs` is optional. When a store keeps committed blobs in the layout
+of containerd's local store, `<blobs>/<algorithm>/<encoded>`, a containerd
+supporting it opens blobs from that directory rather than reading them over
+the API. The store must only make complete blobs visible there and remove a
+blob from it when the blob is deleted.
+
+## Running the store
+
+The crate's binary, `containerd-content`, serves a store with its blobs in
+containerd's local layout under `<root>/blobs`:
+
+```bash
+cargo run -p containerd-content -- /run/mycontent.sock /var/lib/mycontent
+```
+
+The design of the store is in [docs/design.md](docs/design.md).

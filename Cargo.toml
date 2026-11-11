@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/client",
+    "crates/content",
     "crates/logging",
     "crates/pause",
     "crates/runc",

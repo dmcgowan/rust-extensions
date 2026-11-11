@@ -1,0 +1,42 @@
+[package]
+name = "containerd-content"
+version = "0.1.0"
+authors = ["The containerd Authors"]
+description = "A shared content store for containerd, served as a proxy plugin"
+keywords = ["containerd", "server", "grpc", "containers", "content"]
+categories = ["api-bindings", "asynchronous", "filesystem"]
+
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+async-stream = "0.3.6"
+bytes = "1"
+futures = { workspace = true, features = ["std", "alloc"] }
+hex = { version = "0.4", default-features = false, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+prost = { workspace = true, features = ["derive", "std"] }
+prost-types = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
+simple_logger = { workspace = true, features = ["timestamps"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+tonic = { workspace = true, features = ["codegen", "router", "server"] }
+tonic-prost.workspace = true
+
+[dev-dependencies]
+containerd-client = { path = "../client" }
+serde_json = { workspace = true, features = ["std"] }
+tempfile.workspace = true
+tokio-stream = { version = "0.1", default-features = false, features = ["net", "sync"] }
+tonic = { workspace = true, features = ["channel"] }
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["prost", "tonic-prost"]

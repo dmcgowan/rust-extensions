@@ -6,6 +6,10 @@ C-client:
   - changed-files:
       - any-glob-to-any-file: crates/client/**
 
+C-content:
+  - changed-files:
+      - any-glob-to-any-file: crates/content/**
+
 C-logging:
   - changed-files:
       - any-glob-to-any-file: crates/logging/**
