@@ -148,6 +148,9 @@ struct Inner {
     /// Cleared when an index write fails. Lookups then use the filesystem
     /// until the index is rebuilt.
     index_trusted: AtomicBool,
+    /// Set while the index is rebuilt after an unclean shutdown.
+    rebuilding: AtomicBool,
+    ready: (Mutex<bool>, std::sync::Condvar),
     digest_locks: DigestLocks,
     ingest_locks: IngestLocks,
     pending: Arc<gc::Pending>,
@@ -204,13 +207,23 @@ impl Store {
 
         let (tree, orphans) =
             Tree::load(&state.join("root"), config.root_policy, config.max_depth)?;
-        let (index, clean) = Index::open(&state.join("index.redb"))?;
+        let index_path = state.join("index.redb");
+        // A new store has nothing to rebuild.
+        let fresh = !index_path.exists()
+            && fs::read_dir(state.join("blobs").join("sha256"))
+                .at(state)?
+                .next()
+                .is_none();
+        let (index, clean) = Index::open(&index_path)?;
+        let clean = clean || fresh;
         let store = Store {
             inner: Arc::new(Inner {
                 state: state.clone(),
                 tree: RwLock::new(tree),
                 index,
                 index_trusted: AtomicBool::new(true),
+                rebuilding: AtomicBool::new(false),
+                ready: (Mutex::new(clean), std::sync::Condvar::new()),
                 digest_locks: DigestLocks::new(),
                 ingest_locks: IngestLocks::default(),
                 pending: Arc::default(),
@@ -226,13 +239,66 @@ impl Store {
             fs::rename(&orphan, &trash).at(&orphan)?;
         }
         store.empty_trash()?;
-        if !clean {
-            store.rebuild()?;
+        if clean {
+            store.load_quota()?;
+        } else {
+            store.start_rebuild();
         }
-        store.load_quota()?;
         store.start_checkpoints();
         store.start_drainer();
         Ok(store)
+    }
+
+    /// Rebuilds the index in the background after an unclean shutdown
+    /// (§12). Until it is done the store is degraded: lookups use the
+    /// filesystem, and changes return Unavailable.
+    fn start_rebuild(&self) {
+        self.inner.index_trusted.store(false, Ordering::Relaxed);
+        self.inner.rebuilding.store(true, Ordering::Relaxed);
+        let store = self.clone();
+        std::thread::Builder::new()
+            .name("index-rebuild".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                match store.rebuild().and_then(|()| store.load_quota()) {
+                    Ok(()) => log::info!("index rebuilt in {:?}", started.elapsed()),
+                    // Left degraded: the next start rebuilds again.
+                    Err(e) => {
+                        log::error!("rebuilding the index failed, the store stays read-only: {e}");
+                        return;
+                    }
+                }
+                store.inner.rebuilding.store(false, Ordering::Relaxed);
+                let (lock, ready) = &store.inner.ready;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            })
+            .expect("spawning the rebuild");
+    }
+
+    /// Whether the store is rebuilding its index after an unclean shutdown.
+    pub fn is_degraded(&self) -> bool {
+        self.inner.rebuilding.load(Ordering::Relaxed)
+    }
+
+    /// Waits until a rebuild after an unclean shutdown has finished.
+    pub fn wait_ready(&self) {
+        let (lock, ready) = &self.inner.ready;
+        let mut done = lock.lock().unwrap();
+        while !*done && self.is_degraded() {
+            done = ready.wait(done).unwrap();
+        }
+    }
+
+    /// Fails changes while the index is being rebuilt: they could not be
+    /// recorded or charged.
+    fn changing(&self) -> Result<()> {
+        if self.is_degraded() {
+            return Err(Error::Unavailable(
+                "the store is rebuilding its index after an unclean shutdown".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Charges every endpoint with what it holds and writes.
@@ -272,6 +338,7 @@ impl Store {
         bytes: Option<u64>,
         ingests: Option<u64>,
     ) -> Result<Node> {
+        self.changing()?;
         let mut tree = self.inner.tree.write().unwrap();
         let node = tree
             .update(id, |r| {
@@ -297,6 +364,7 @@ impl Store {
 
     /// The size accounting of endpoint `id` and its subtree.
     pub fn subtree_usage(&self, id: HolderId) -> Result<SubtreeUsage> {
+        self.changing()?;
         self.inner.quota.lock().unwrap().usage(id)
     }
 
@@ -330,6 +398,7 @@ impl Store {
         });
         let mut scanned = Vec::new();
         for holder in &holders {
+            self.remove_incomplete_ingests(holder)?;
             for digest in self.scan_view(holder)? {
                 let global = self.global_path(&digest);
                 match fs::metadata(&global) {
@@ -351,6 +420,22 @@ impl Store {
         self.inner.index.rebuild(&ids, scanned)?;
         self.remove_unheld()?;
         self.inner.index_trusted.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Removes ingests a crash interrupted before their ref was written, or
+    /// whose ref was lost: the directory is named by the ref's sha256.
+    fn remove_incomplete_ingests(&self, holder: &Holder) -> Result<()> {
+        let dir = holder.dir.join("ingest");
+        for entry in fs::read_dir(&dir).at(&dir)? {
+            let entry = entry.at(&dir)?;
+            let path = entry.path();
+            let intact = fs::read(path.join("ref"))
+                .is_ok_and(|r| Some(Digest::of(&r).hex()) == entry.file_name().to_str());
+            if !intact {
+                fsutil::remove_tree(&path)?;
+            }
+        }
         Ok(())
     }
 
@@ -414,6 +499,7 @@ impl Store {
 
     /// Creates the endpoint `id` under `parent`.
     pub fn create_endpoint(&self, parent: HolderId, id: &str, spec: EndpointSpec) -> Result<Node> {
+        self.changing()?;
         let mut tree = self.inner.tree.write().unwrap();
         let node = tree.create(parent, id, spec)?.clone();
         self.inner.quota.lock().unwrap().add(
@@ -532,6 +618,10 @@ impl Store {
     /// Links `digest` into `holder` from the first endpoint in its scope
     /// holding it. Returns whether it did.
     fn take_from_scope(&self, holder: &Holder, digest: &Digest) -> Result<bool> {
+        if self.is_degraded() {
+            // Taking content is a change; the client uploads it instead.
+            return Ok(false);
+        }
         let scope = self.with_tree(|tree| {
             let node = tree.get(holder.id)?;
             Ok::<_, Error>(match node.record.policy {
@@ -641,6 +731,7 @@ impl Store {
     /// Removes a blob from `holder`. The blob is removed from the store by
     /// the next cleanup once no holder links it.
     pub fn delete(&self, holder: &Holder, digest: &Digest) -> Result<()> {
+        self.changing()?;
         // Deleted content must not come back after a restart.
         self.unlink(holder, digest, true, true).map(|_| ())
     }
@@ -697,6 +788,7 @@ impl Store {
         total: Option<u64>,
         expected: Option<&Digest>,
     ) -> Result<IngestWriter> {
+        self.changing()?;
         if r#ref.is_empty() {
             return Err(Error::InvalidArgument("ref must not be empty".into()));
         }
@@ -740,6 +832,7 @@ impl Store {
 
     /// Aborts the ingest `ref` of `holder`, discarding its data.
     pub fn abort(&self, holder: &Holder, r#ref: &str) -> Result<()> {
+        self.changing()?;
         let dir = ingest::ingest_dir(holder, r#ref);
         let written = ingest::read_status(&dir)?.map_or(0, |s| s.offset);
         let trash = self.trash_path();

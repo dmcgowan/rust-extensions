@@ -14,12 +14,17 @@
    limitations under the License.
 */
 
-use std::{os::unix::fs::MetadataExt, time::Duration};
+use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    time::Duration,
+};
 
 use super::*;
 
 pub(crate) fn open(dir: &tempfile::TempDir) -> Store {
-    Store::open(Config::new(dir.path().join("state"))).unwrap()
+    let store = Store::open(Config::new(dir.path().join("state"))).unwrap();
+    store.wait_ready();
+    store
 }
 
 pub(crate) fn write(store: &Store, holder: &Holder, r#ref: &str, data: &[u8]) -> Result<Digest> {
@@ -476,6 +481,27 @@ fn rebuilds_the_index_after_an_unclean_shutdown() {
 }
 
 #[test]
+fn a_rebuild_removes_ingests_a_crash_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = open(&dir);
+        let root = store.root();
+        drop(store.writer(&root, "intact", None, None).unwrap());
+        drop(store.writer(&root, "lost", None, None).unwrap());
+        // The ref is written without a sync, so a crash may empty it.
+        fs::write(ingest::ingest_dir(&root, "lost").join("ref"), "").unwrap();
+        store.inner.index_trusted.store(false, Ordering::Relaxed);
+    }
+    let store = open(&dir);
+    store.wait_ready();
+    let statuses = store.statuses(&store.root()).unwrap();
+    assert_eq!(
+        statuses.iter().map(|s| s.r#ref.as_str()).collect::<Vec<_>>(),
+        ["intact"]
+    );
+}
+
+#[test]
 fn a_clean_restart_keeps_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let before = {
@@ -814,4 +840,76 @@ fn the_free_space_floor_blocks_charges() {
     let root = store.root();
     let mut w = store.writer(&root, "a", None, None).unwrap();
     assert!(exhausted(w.write(b"x")));
+}
+
+#[test]
+fn a_degraded_store_serves_reads_and_rejects_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let digest = write(&store, &root, "a", b"readable").unwrap();
+    let child = store
+        .create_endpoint(ROOT, "c", EndpointSpec::default())
+        .unwrap();
+    let child = store.holder(child.id()).unwrap();
+
+    store.inner.rebuilding.store(true, Ordering::Relaxed);
+    store.inner.index_trusted.store(false, Ordering::Relaxed);
+    assert_eq!(store.info(&root, &digest).unwrap().size, 8);
+    assert_eq!(store.list(&root).unwrap().len(), 1);
+    assert!(store.open_blob(&root, &digest).is_ok());
+    // Taking from scope is a change, so the child uploads instead.
+    assert!(store.info(&child, &digest).unwrap_err().is_not_found());
+    for err in [
+        store.delete(&root, &digest).unwrap_err(),
+        store.writer(&root, "b", None, None).unwrap_err(),
+        store.abort(&root, "b").unwrap_err(),
+        store
+            .create_endpoint(ROOT, "d", EndpointSpec::default())
+            .unwrap_err(),
+        store.remove_endpoint(child.id).unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::Unavailable(_)), "{err}");
+    }
+    store.inner.rebuilding.store(false, Ordering::Relaxed);
+}
+
+#[test]
+fn recovers_from_a_crash_at_every_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (held, digest_view_only, ingest_dir) = {
+        let store = open(&dir);
+        let root = store.root();
+        let held = write(&store, &root, "held", b"held").unwrap();
+        // Published but not linked: a crash during a commit.
+        let unlinked = write(&store, &root, "x", b"unlinked").unwrap();
+        fs::remove_file(root.blob_path(&unlinked)).unwrap();
+        // Linked but its blob gone.
+        let gone = write(&store, &root, "y", b"gone").unwrap();
+        fs::set_permissions(store.global_path(&gone), fs::Permissions::from_mode(0o644)).unwrap();
+        // Remove the stored blob: link count of the view's link drops to 1.
+        fs::remove_file(store.global_path(&gone)).unwrap();
+        // An ingest interrupted before its ref was written.
+        let partial = root.dir.join("ingest").join("partial");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("data"), b"x").unwrap();
+        // Trash left behind.
+        fs::create_dir_all(dir.path().join("state/trash/leftover")).unwrap();
+        store.inner.index_trusted.store(false, Ordering::Relaxed);
+        (held, unlinked, partial)
+    };
+    let store = open(&dir);
+    let root = store.root();
+    // Only the blob still stored is listed; the link to the removed one is
+    // gone.
+    assert_eq!(store.list(&root).unwrap().len(), 1);
+    store.info(&root, &held).unwrap();
+    assert!(!store.global_path(&digest_view_only).exists());
+    assert!(!ingest_dir.exists());
+    assert_eq!(
+        fs::read_dir(dir.path().join("state/trash"))
+            .unwrap()
+            .count(),
+        0
+    );
 }

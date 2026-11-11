@@ -30,9 +30,17 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     fs::File::open(dir).and_then(|d| d.sync_all()).at(dir)
 }
 
-/// Writes `data` to `path` atomically: a temporary file in the same directory
-/// is written, synced and renamed over `path`, and the directory synced.
+/// Writes `data` to `path` atomically and durably: a temporary file in the
+/// same directory is written, synced and renamed over `path`, and the
+/// directory synced.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_replace(path, data, true)
+}
+
+/// Writes `data` to `path` by renaming a temporary file over it, syncing the
+/// file and directory when `durable` is set. Without it, a crash may leave
+/// the old file, the new one, or the new one empty.
+pub(crate) fn write_replace(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     let dir = path.parent().expect("path has a parent");
     let tmp = dir.join(format!(
         ".{}.tmp",
@@ -42,14 +50,19 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         use io::Write;
         let mut f = fs::File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.at(path)?;
-    sync_dir(dir)
+    if durable {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Removes a directory tree, treating a missing tree as removed.

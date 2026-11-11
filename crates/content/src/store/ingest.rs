@@ -185,8 +185,9 @@ impl IngestWriter {
             .open(&data)
             .at(&data)?;
         // The ref is written last: an ingest without it is incomplete and
-        // is not listed.
-        fsutil::write_atomic(&dir.join("ref"), r#ref.as_bytes())?;
+        // is not listed. Nothing is synced: an ingest a crash damages is
+        // removed by the rebuild after it, and its client writes it again.
+        fsutil::write_replace(&dir.join("ref"), r#ref.as_bytes(), false)?;
         Ok(IngestWriter {
             store,
             holder,

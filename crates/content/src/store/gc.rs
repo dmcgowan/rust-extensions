@@ -255,6 +255,7 @@ impl Store {
                 "the root endpoint cannot be removed".into(),
             ));
         }
+        self.changing()?;
         let mut tree = self.inner.tree.write().unwrap();
         let top = tree.get(id)?.dir.clone();
         let trash = self.trash_path();
@@ -304,6 +305,9 @@ impl Store {
 
     /// Aborts ingests nobody has written for `ingest_expiry`.
     pub(crate) fn expire_ingests(&self) -> Result<usize> {
+        if self.is_degraded() {
+            return Ok(0);
+        }
         let expiry = self.inner.gc.ingest_expiry;
         let holders: Vec<_> = self.with_tree(|tree| {
             tree.nodes()
