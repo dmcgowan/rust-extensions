@@ -33,7 +33,7 @@ use super::{
     error::{Error, IoContext, Result},
     fsutil,
     locks::IngestGuard,
-    Holder, Store,
+    Holder, Staged, Store,
 };
 use crate::{Digest, Digester};
 
@@ -139,11 +139,29 @@ impl IngestWriter {
             // A resume with a different total starts the content again.
             let conflicting = matches!(total, Some(t) if status.total != 0 && t != status.total);
             if !conflicting {
+                // Content which cannot fit fails before any is accepted.
+                if let Some(t) = total {
+                    store
+                        .quota()
+                        .check(holder.id, t.saturating_sub(status.offset))?;
+                }
                 return Self::resume(store, holder, r#ref, dir, status, total, guard);
             }
+            fsutil::remove_tree(&dir)?;
+            store.quota().release(holder.id, status.offset, 1);
         }
         fsutil::remove_tree(&dir)?;
-        Self::create(store, holder, r#ref, dir, total.unwrap_or(0), guard)
+        {
+            let mut quota = store.quota();
+            quota.check(holder.id, total.unwrap_or(0))?;
+            quota.charge(holder.id, 0, 1, true)?;
+        }
+        let id = holder.id;
+        Self::create(store.clone(), holder, r#ref, dir, total.unwrap_or(0), guard).inspect_err(
+            |_| {
+                store.quota().release(id, 0, 1);
+            },
+        )
     }
 
     fn create(
@@ -252,9 +270,14 @@ impl IngestWriter {
     /// Appends `data` and returns the new offset.
     pub fn write(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.digester.len();
-        self.file
-            .write_all_at(data, offset)
-            .at(&self.dir.join("data"))?;
+        let len = data.len() as u64;
+        // Charged before it is written, so the limit is never exceeded.
+        self.store.quota().charge(self.holder.id, len, 0, true)?;
+        if let Err(e) = self.file.write_all_at(data, offset) {
+            // The written part, if any, is overwritten by the next write.
+            self.store.quota().release(self.holder.id, len, 0);
+            return Err(Error::io(&self.dir.join("data"), e));
+        }
         self.digester.update(data);
         self.updated_at = SystemTime::now();
         Ok(self.digester.len())
@@ -267,6 +290,9 @@ impl IngestWriter {
             ));
         }
         self.file.set_len(0).at(&self.dir.join("data"))?;
+        self.store
+            .quota()
+            .release(self.holder.id, self.digester.len(), 0);
         self.digester = Digester::new();
         self.updated_at = SystemTime::now();
         Ok(())
@@ -304,9 +330,15 @@ impl IngestWriter {
         }
         self.file.sync_data().at(&data)?;
 
-        let held = self
-            .store
-            .publish(&self.holder, &digest, len, Some((&self.file, &data)))?;
+        let held = self.store.publish(
+            &self.holder,
+            &digest,
+            Some(Staged {
+                file: &self.file,
+                path: &data,
+                len,
+            }),
+        )?;
         // The data is published or redundant, so the ingest goes.
         fsutil::remove_tree(&self.dir)?;
         if held {

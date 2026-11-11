@@ -650,3 +650,168 @@ fn the_root_endpoint_cannot_be_removed() {
         Err(Error::InvalidArgument(_))
     ));
 }
+
+fn limited(store: &Store, parent: HolderId, id: &str, bytes: u64, ingests: u64) -> Holder {
+    let node = store
+        .create_endpoint(
+            parent,
+            id,
+            EndpointSpec {
+                limit_bytes: bytes,
+                limit_ingests: ingests,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.holder(node.id()).unwrap()
+}
+
+fn used(store: &Store, holder: &Holder) -> (u64, u64) {
+    let u = store.subtree_usage(holder.id).unwrap();
+    (u.bytes, u.ingests)
+}
+
+fn exhausted<T: std::fmt::Debug>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::ResourceExhausted(_)))
+}
+
+#[test]
+fn charges_writes_and_holdings_against_every_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let p = limited(&store, ROOT, "p", 10, 0);
+    let c = limited(&store, p.id, "c", 100, 0);
+
+    let mut w = store.writer(&c, "a", None, None).unwrap();
+    w.write(b"12345678").unwrap();
+    assert_eq!(used(&store, &c), (8, 1));
+    assert_eq!(used(&store, &p), (8, 1));
+    // The parent's limit applies to the child.
+    assert!(exhausted(w.write(b"abc")));
+    assert_eq!(w.offset(), 8);
+    w.commit(8, None).unwrap();
+    assert_eq!(used(&store, &c), (8, 0));
+    assert_eq!(used(&store, &store.root()), (8, 0));
+    assert_eq!(store.subtree_usage(c.id).unwrap().available_bytes, 2);
+}
+
+#[test]
+fn rejects_content_that_cannot_fit_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let c = limited(&store, ROOT, "c", 10, 0);
+    assert!(exhausted(store.writer(&c, "a", Some(11), None)));
+    assert_eq!(used(&store, &c), (0, 0));
+    store.writer(&c, "a", Some(10), None).unwrap();
+}
+
+#[test]
+fn taking_content_from_scope_is_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let digest = write(&store, &store.root(), "a", b"0123456789").unwrap();
+    let small = limited(&store, ROOT, "small", 5, 0);
+    assert!(exhausted(store.info(&small, &digest)));
+    assert!(store.open_blob(&small, &digest).is_err());
+    let big = limited(&store, ROOT, "big", 50, 0);
+    store.info(&big, &digest).unwrap();
+    assert_eq!(used(&store, &big), (10, 0));
+}
+
+#[test]
+fn releases_charges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let c = limited(&store, ROOT, "c", 100, 0);
+    let digest = write(&store, &c, "a", b"abc").unwrap();
+    assert_eq!(used(&store, &c), (3, 0));
+    store.delete(&c, &digest).unwrap();
+    assert_eq!(used(&store, &c), (0, 0));
+
+    let mut w = store.writer(&c, "t", None, None).unwrap();
+    w.write(b"abcdef").unwrap();
+    w.truncate(0).unwrap();
+    assert_eq!(used(&store, &c), (0, 1));
+    w.write(b"xy").unwrap();
+    drop(w);
+    store.abort(&c, "t").unwrap();
+    // Charged until the data is removed.
+    assert_eq!(used(&store, &c), (2, 1));
+    store.cleanup().unwrap();
+    assert_eq!(used(&store, &c), (0, 0));
+
+    // A commit of content the endpoint holds only releases the ingest.
+    write(&store, &c, "b", b"same").unwrap();
+    assert!(write(&store, &c, "c", b"same")
+        .unwrap_err()
+        .is_already_exists());
+    assert_eq!(used(&store, &c), (4, 0));
+}
+
+#[test]
+fn limits_open_ingests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let c = limited(&store, ROOT, "c", 0, 2);
+    drop(store.writer(&c, "a", None, None).unwrap());
+    drop(store.writer(&c, "b", None, None).unwrap());
+    assert!(exhausted(store.writer(&c, "c", None, None)));
+    // Resuming is always allowed.
+    drop(store.writer(&c, "a", None, None).unwrap());
+}
+
+#[test]
+fn lowering_a_limit_blocks_new_charges_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let c = limited(&store, ROOT, "c", 100, 0);
+    let digest = write(&store, &c, "a", b"0123456789").unwrap();
+    store.set_limits(c.id, Some(5), None).unwrap();
+    store.info(&c, &digest).unwrap();
+    assert!(exhausted(write(&store, &c, "b", b"x")));
+    store.delete(&c, &digest).unwrap();
+    write(&store, &c, "b", b"x").unwrap();
+}
+
+#[test]
+fn teardown_releases_the_subtree_from_ancestors() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let p = limited(&store, ROOT, "p", 100, 0);
+    let c = limited(&store, p.id, "c", 0, 0);
+    write(&store, &c, "a", b"abcd").unwrap();
+    drop(store.writer(&c, "b", None, None).unwrap());
+    assert_eq!(used(&store, &p), (4, 1));
+    store.remove_endpoint(c.id).unwrap();
+    assert_eq!(used(&store, &p), (0, 0));
+}
+
+#[test]
+fn accounting_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p_id, before) = {
+        let store = open(&dir);
+        let p = limited(&store, ROOT, "p", 100, 0);
+        let c = limited(&store, p.id, "c", 50, 3);
+        write(&store, &c, "a", b"abcd").unwrap();
+        let mut w = store.writer(&c, "b", None, None).unwrap();
+        w.write(b"xyz").unwrap();
+        drop(w);
+        (p.id, store.subtree_usage(p.id).unwrap())
+    };
+    let store = open(&dir);
+    assert_eq!(store.subtree_usage(p_id).unwrap(), before);
+    assert_eq!(before.bytes, 7);
+    assert_eq!(before.ingests, 1);
+}
+
+#[test]
+fn the_free_space_floor_blocks_charges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(dir.path().join("state"));
+    config.min_free_bytes = u64::MAX / 2;
+    let store = Store::open(config).unwrap();
+    let root = store.root();
+    let mut w = store.writer(&root, "a", None, None).unwrap();
+    assert!(exhausted(w.write(b"x")));
+}

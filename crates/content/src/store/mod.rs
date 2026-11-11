@@ -40,7 +40,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
     },
     time::{Duration, SystemTime},
 };
@@ -53,12 +53,14 @@ mod gc;
 mod index;
 mod ingest;
 mod locks;
+mod quota;
 pub mod tree;
 
 pub use error::{Error, Result};
 pub use gc::{Freed, GcConfig};
 pub use index::HolderUsage;
 pub use ingest::{IngestStatus, IngestWriter};
+pub use quota::SubtreeUsage;
 pub use tree::{EndpointRecord, EndpointSpec, Node, Policy, Tree};
 
 use self::{
@@ -94,6 +96,8 @@ pub struct Config {
     /// How deep endpoints may be nested below the root.
     pub max_depth: usize,
     pub gc: GcConfig,
+    /// Additions fail when the filesystem has less free space than this.
+    pub min_free_bytes: u64,
 }
 
 impl Config {
@@ -103,8 +107,17 @@ impl Config {
             root_policy: Policy::Shared,
             max_depth: 8,
             gc: GcConfig::default(),
+            min_free_bytes: 0,
         }
     }
+}
+
+/// An ingest's data being published as a blob.
+pub(crate) struct Staged<'a> {
+    pub file: &'a fs::File,
+    pub path: &'a Path,
+    /// The bytes charged to the ingest.
+    pub len: u64,
 }
 
 /// A directory of links to blobs, with the ingests that write into it.
@@ -139,6 +152,7 @@ struct Inner {
     ingest_locks: IngestLocks,
     pending: Arc<gc::Pending>,
     gc: GcConfig,
+    quota: Mutex<quota::Quota>,
     trash_seq: AtomicU64,
     _lock: Flock<fs::File>,
 }
@@ -201,6 +215,7 @@ impl Store {
                 ingest_locks: IngestLocks::default(),
                 pending: Arc::default(),
                 gc: config.gc.clone(),
+                quota: Mutex::new(quota::Quota::new(state.clone(), config.min_free_bytes)),
                 trash_seq: AtomicU64::new(0),
                 _lock: lock,
             }),
@@ -214,9 +229,75 @@ impl Store {
         if !clean {
             store.rebuild()?;
         }
+        store.load_quota()?;
         store.start_checkpoints();
         store.start_drainer();
         Ok(store)
+    }
+
+    /// Charges every endpoint with what it holds and writes.
+    fn load_quota(&self) -> Result<()> {
+        let nodes: Vec<(Holder, Option<HolderId>, u64, u64)> = self.with_tree(|tree| {
+            tree.nodes()
+                .map(|n| {
+                    (
+                        Holder {
+                            id: n.id(),
+                            dir: n.dir.clone(),
+                        },
+                        n.parent,
+                        n.record.limit_bytes,
+                        n.record.limit_ingests,
+                    )
+                })
+                .collect()
+        });
+        let mut quota = self.inner.quota.lock().unwrap();
+        for (holder, parent, bytes, ingests) in &nodes {
+            quota.add(holder.id, *parent, *bytes, *ingests);
+        }
+        for (holder, ..) in &nodes {
+            let held = self.inner.index.usage(holder.id)?.bytes;
+            let statuses = self.statuses(holder)?;
+            let writing: u64 = statuses.iter().map(|s| s.offset).sum();
+            quota.charge(holder.id, held + writing, statuses.len() as u64, false)?;
+        }
+        Ok(())
+    }
+
+    /// Sets the limits of endpoint `id`. Unset limits are left as they are.
+    pub fn set_limits(
+        &self,
+        id: HolderId,
+        bytes: Option<u64>,
+        ingests: Option<u64>,
+    ) -> Result<Node> {
+        let mut tree = self.inner.tree.write().unwrap();
+        let node = tree
+            .update(id, |r| {
+                if let Some(bytes) = bytes {
+                    r.limit_bytes = bytes;
+                }
+                if let Some(ingests) = ingests {
+                    r.limit_ingests = ingests;
+                }
+            })?
+            .clone();
+        self.inner
+            .quota
+            .lock()
+            .unwrap()
+            .set_limits(id, bytes, ingests);
+        Ok(node)
+    }
+
+    pub(crate) fn quota(&self) -> std::sync::MutexGuard<'_, quota::Quota> {
+        self.inner.quota.lock().unwrap()
+    }
+
+    /// The size accounting of endpoint `id` and its subtree.
+    pub fn subtree_usage(&self, id: HolderId) -> Result<SubtreeUsage> {
+        self.inner.quota.lock().unwrap().usage(id)
     }
 
     /// Makes index writes durable every few seconds, until the store is
@@ -334,7 +415,14 @@ impl Store {
     /// Creates the endpoint `id` under `parent`.
     pub fn create_endpoint(&self, parent: HolderId, id: &str, spec: EndpointSpec) -> Result<Node> {
         let mut tree = self.inner.tree.write().unwrap();
-        tree.create(parent, id, spec).cloned()
+        let node = tree.create(parent, id, spec)?.clone();
+        self.inner.quota.lock().unwrap().add(
+            node.id(),
+            Some(parent),
+            node.record.limit_bytes,
+            node.record.limit_ingests,
+        );
+        Ok(node)
     }
 
     pub fn state(&self) -> &Path {
@@ -359,12 +447,14 @@ impl Store {
     /// held the content. A stored blob the holder did not hold is new
     /// content to it, whether another holder links it or it was deleted and
     /// awaits cleanup.
+    ///
+    /// A staged ingest's charge becomes the holding's. Without one, the
+    /// holding is charged and the link fails when it is over a limit.
     fn publish(
         &self,
         holder: &Holder,
         digest: &Digest,
-        _size: u64,
-        staged: Option<(&fs::File, &Path)>,
+        staged: Option<Staged<'_>>,
     ) -> Result<bool> {
         let global = self.global_path(digest);
         let view = holder.blob_path(digest);
@@ -377,26 +467,48 @@ impl Store {
         };
         let mut held = false;
         if !stored {
-            let Some((file, path)) = staged else {
+            let Some(staged) = &staged else {
                 return Err(Error::NotFound(digest.to_string()));
             };
-            ingest::seal(file, path)?;
-            fs::rename(path, &global).at(&global)?;
+            ingest::seal(staged.file, staged.path)?;
+            fs::rename(staged.path, &global).at(&global)?;
             fsutil::sync_dir(global.parent().unwrap())?;
+        }
+        let meta = fs::metadata(&global).at(&global)?;
+        let size = meta.len();
+        {
+            let mut quota = self.inner.quota.lock().unwrap();
+            match &staged {
+                Some(staged) => {
+                    quota.release(holder.id, staged.len, 1);
+                    quota.charge(holder.id, size, 0, false)?;
+                }
+                None => quota.charge(holder.id, size, 0, true)?,
+            }
         }
         match fs::hard_link(&global, &view) {
             Ok(()) => {
                 fsutil::sync_dir(view.parent().unwrap())?;
-                let meta = fs::metadata(&global).at(&global)?;
-                self.record(self.inner.index.link(
-                    holder.id,
-                    digest,
-                    meta.len(),
-                    fsutil::mtime(&meta),
-                ));
+                self.record(
+                    self.inner
+                        .index
+                        .link(holder.id, digest, size, fsutil::mtime(&meta)),
+                );
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => held = true,
-            Err(e) => return Err(Error::io(&view, e)),
+            Err(e) => {
+                // Not linked, so not held.
+                self.inner.quota.lock().unwrap().release(holder.id, size, 0);
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    held = true;
+                } else if e.raw_os_error() == Some(nix::errno::Errno::EMLINK as i32) {
+                    // ext4 allows 65,000 links to an inode.
+                    return Err(Error::ResourceExhausted(format!(
+                        "{digest} has as many holders as the filesystem allows"
+                    )));
+                } else {
+                    return Err(Error::io(&view, e));
+                }
+            }
         }
         Ok(held)
     }
@@ -445,7 +557,7 @@ impl Store {
         if !found {
             return Ok(false);
         }
-        match self.publish(holder, digest, 0, None) {
+        match self.publish(holder, digest, None) {
             Ok(_) => Ok(true),
             // Deleted from the store since.
             Err(e) if e.is_not_found() => Ok(false),
@@ -530,16 +642,23 @@ impl Store {
     /// the next cleanup once no holder links it.
     pub fn delete(&self, holder: &Holder, digest: &Digest) -> Result<()> {
         // Deleted content must not come back after a restart.
-        self.unlink(holder, digest, true).map(|_| ())
+        self.unlink(holder, digest, true, true).map(|_| ())
     }
 
     /// Removes `holder`'s link to `digest`, syncing the directory when
-    /// `sync` is set, and queues the blob when it lost its last holder.
-    /// Returns whether it did.
-    fn unlink(&self, holder: &Holder, digest: &Digest, sync: bool) -> Result<bool> {
+    /// `sync` is set and releasing the holding's charge when `release` is,
+    /// and queues the blob when it lost its last holder. Returns whether it
+    /// did.
+    fn unlink(&self, holder: &Holder, digest: &Digest, sync: bool, release: bool) -> Result<bool> {
         let view = holder.blob_path(digest);
         let _stripe = self.inner.digest_locks.lock(digest);
+        let size = fs::symlink_metadata(&view)
+            .map_err(|e| Error::io_or_not_found(&view, digest, e))?
+            .len();
         fs::remove_file(&view).map_err(|e| Error::io_or_not_found(&view, digest, e))?;
+        if release {
+            self.inner.quota.lock().unwrap().release(holder.id, size, 0);
+        }
         if sync {
             fsutil::sync_dir(view.parent().unwrap())?;
         }
@@ -622,12 +741,16 @@ impl Store {
     /// Aborts the ingest `ref` of `holder`, discarding its data.
     pub fn abort(&self, holder: &Holder, r#ref: &str) -> Result<()> {
         let dir = ingest::ingest_dir(holder, r#ref);
+        let written = ingest::read_status(&dir)?.map_or(0, |s| s.offset);
         let trash = self.trash_path();
         fs::rename(&dir, &trash)
             .map_err(|e| Error::io_or_not_found(&dir, format!("ingest {}", r#ref), e))?;
         // An aborted ingest must not come back after a restart.
         fsutil::sync_dir(dir.parent().unwrap())?;
-        self.inner.pending.trash(trash);
+        // The ingest stays charged until its data is removed.
+        self.inner
+            .pending
+            .trash(trash, Some((holder.id, written, 1)));
         Ok(())
     }
 

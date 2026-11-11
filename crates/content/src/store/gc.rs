@@ -77,13 +77,17 @@ impl Freed {
     }
 }
 
+/// Bytes and ingests charged to a holder.
+pub(crate) type Charge = (HolderId, u64, u64);
+
 #[derive(Default)]
 struct Queue {
     next_seq: u64,
     /// Blobs which may have lost their last holder.
     blobs: VecDeque<(u64, Digest)>,
-    /// Directories moved to the trash.
-    trash: VecDeque<(u64, PathBuf)>,
+    /// Directories moved to the trash, with the charge released once each
+    /// is removed.
+    trash: VecDeque<(u64, PathBuf, Option<Charge>)>,
     /// When a removal was last queued, and when the oldest still queued was.
     last: Option<Instant>,
     oldest: Option<Instant>,
@@ -118,8 +122,8 @@ impl Pending {
         self.push(|q, seq| q.blobs.push_back((seq, digest)));
     }
 
-    pub(crate) fn trash(&self, dir: PathBuf) {
-        self.push(|q, seq| q.trash.push_back((seq, dir)));
+    pub(crate) fn trash(&self, dir: PathBuf, charge: Option<Charge>) {
+        self.push(|q, seq| q.trash.push_back((seq, dir, charge)));
     }
 
     /// Stops the drainer.
@@ -159,8 +163,9 @@ impl Inner {
                 blobs.push(q.blobs.pop_front().unwrap().1);
             }
             let mut trash = Vec::new();
-            while q.trash.front().is_some_and(|(seq, _)| *seq < barrier) {
-                trash.push(q.trash.pop_front().unwrap().1);
+            while q.trash.front().is_some_and(|(seq, ..)| *seq < barrier) {
+                let (_, dir, charge) = q.trash.pop_front().unwrap();
+                trash.push((dir, charge));
             }
             if q.blobs.is_empty() && q.trash.is_empty() {
                 q.oldest = None;
@@ -172,9 +177,15 @@ impl Inner {
         let mut freed = Freed::default();
         // Trash first: links in a torn-down view keep its blobs' link counts
         // up until they are gone.
-        for dir in &trash {
+        for (dir, charge) in &trash {
             fsutil::remove_tree(dir)?;
             freed.trash += 1;
+            if let Some((holder, bytes, ingests)) = charge {
+                self.quota
+                    .lock()
+                    .unwrap()
+                    .release(*holder, *bytes, *ingests);
+            }
         }
 
         let workers = self.gc.workers.max(1);
@@ -251,6 +262,8 @@ impl Store {
         fsutil::sync_dir(top.parent().expect("endpoints have a parent"))?;
         let removed = tree.remove(id)?;
         drop(tree);
+        let ids: Vec<HolderId> = removed.iter().map(|n| n.id()).collect();
+        self.inner.quota.lock().unwrap().remove(id, &ids);
 
         let mut freed = 0;
         for node in removed {
@@ -276,7 +289,7 @@ impl Store {
                     .collect()
             };
             for (digest, size) in held {
-                match self.unlink(&holder, &digest, false) {
+                match self.unlink(&holder, &digest, false, false) {
                     Ok(true) => freed += size,
                     Ok(false) => {}
                     Err(e) if e.is_not_found() => {}
@@ -285,7 +298,7 @@ impl Store {
             }
             self.record(self.inner.index.remove_holder(holder.id));
         }
-        self.inner.pending.trash(trash);
+        self.inner.pending.trash(trash, None);
         Ok(freed)
     }
 
