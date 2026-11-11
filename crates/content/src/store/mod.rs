@@ -19,6 +19,7 @@
 //! ```text
 //! <state>/
 //!   lock                       flock, one process per state directory
+//!   index.redb                 the index (see index.rs)
 //!   blobs/sha256/<hex>         every blob, read-only
 //!   root/                      the root endpoint
 //!     endpoint.json            its record
@@ -38,26 +39,29 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock, Weak,
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use nix::fcntl::{Flock, FlockArg};
 
 pub mod error;
 mod fsutil;
+mod index;
 mod ingest;
 mod locks;
 pub mod tree;
 
 pub use error::{Error, Result};
+pub use index::HolderUsage;
 pub use ingest::{IngestStatus, IngestWriter};
 pub use tree::{EndpointRecord, EndpointSpec, Node, Policy, Tree};
 
 use self::{
     error::IoContext,
+    index::{Index, Scanned},
     locks::{DigestLocks, IngestLocks},
 };
 use crate::Digest;
@@ -123,6 +127,10 @@ impl Holder {
 struct Inner {
     state: PathBuf,
     tree: RwLock<Tree>,
+    index: Index,
+    /// Cleared when an index write fails. Lookups then use the filesystem
+    /// until the index is rebuilt.
+    index_trusted: AtomicBool,
     digest_locks: DigestLocks,
     ingest_locks: IngestLocks,
     trash_seq: AtomicU64,
@@ -176,10 +184,13 @@ impl Store {
 
         let (tree, orphans) =
             Tree::load(&state.join("root"), config.root_policy, config.max_depth)?;
+        let (index, clean) = Index::open(&state.join("index.redb"))?;
         let store = Store {
             inner: Arc::new(Inner {
                 state: state.clone(),
                 tree: RwLock::new(tree),
+                index,
+                index_trusted: AtomicBool::new(true),
                 digest_locks: DigestLocks::new(),
                 ingest_locks: IngestLocks::default(),
                 trash_seq: AtomicU64::new(0),
@@ -192,7 +203,108 @@ impl Store {
             fs::rename(&orphan, &trash).at(&orphan)?;
         }
         store.empty_trash()?;
+        if !clean {
+            store.rebuild()?;
+        }
+        store.start_checkpoints();
         Ok(store)
+    }
+
+    /// Makes index writes durable every few seconds, until the store is
+    /// dropped.
+    fn start_checkpoints(&self) {
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        std::thread::Builder::new()
+            .name("index-checkpoint".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let Some(inner) = weak.upgrade() else { return };
+                if let Err(e) = inner.index.checkpoint() {
+                    log::warn!("index checkpoint failed: {e}");
+                }
+            })
+            .expect("spawning the checkpoint thread");
+    }
+
+    /// Rebuilds the index from the filesystem, and removes blobs no holder
+    /// links.
+    pub(crate) fn rebuild(&self) -> Result<()> {
+        log::info!("rebuilding the index from {}", self.inner.state.display());
+        let holders: Vec<Holder> = self.with_tree(|tree| {
+            tree.nodes()
+                .map(|n| Holder {
+                    id: n.id(),
+                    dir: n.dir.clone(),
+                })
+                .collect()
+        });
+        let mut scanned = Vec::new();
+        for holder in &holders {
+            for digest in self.scan_view(holder)? {
+                let global = self.global_path(&digest);
+                match fs::metadata(&global) {
+                    Ok(meta) => scanned.push(Scanned {
+                        holder: holder.id,
+                        digest,
+                        size: meta.len(),
+                        created_at: fsutil::mtime(&meta),
+                    }),
+                    // A link whose blob is gone cannot be read.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let _ = fs::remove_file(holder.blob_path(&digest));
+                    }
+                    Err(e) => return Err(Error::io(&global, e)),
+                }
+            }
+        }
+        let ids: Vec<HolderId> = holders.iter().map(|h| h.id).collect();
+        self.inner.index.rebuild(&ids, scanned)?;
+        self.remove_unheld()?;
+        self.inner.index_trusted.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Removes stored blobs no holder links.
+    fn remove_unheld(&self) -> Result<()> {
+        let dir = self.inner.state.join("blobs").join("sha256");
+        for digest in scan_digests(&dir)? {
+            let _stripe = self.inner.digest_locks.lock(&digest);
+            let path = self.global_path(&digest);
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.nlink() == 1
+            {
+                fs::remove_file(&path).at(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The digests `holder` links, from its directory.
+    fn scan_view(&self, holder: &Holder) -> Result<Vec<Digest>> {
+        scan_digests(&holder.blobs_dir().join("sha256"))
+    }
+
+    fn index_trusted(&self) -> bool {
+        self.inner.index_trusted.load(Ordering::Relaxed)
+    }
+
+    /// Applies an index write, distrusting the index when it fails. The
+    /// filesystem change it records has already been made.
+    fn record<T>(&self, result: Result<T>) {
+        if let Err(e) = result {
+            log::error!("index write failed, using the filesystem until it is rebuilt: {e}");
+            self.inner.index_trusted.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// What `holder` uses, from the index.
+    pub fn usage(&self, holder: HolderId) -> Result<HolderUsage> {
+        if !self.index_trusted() {
+            return Err(Error::Unavailable(
+                "usage is unavailable until the index is rebuilt".into(),
+            ));
+        }
+        self.inner.index.usage(holder)
     }
 
     /// Runs `f` with the endpoint tree.
@@ -264,7 +376,16 @@ impl Store {
             fsutil::sync_dir(global.parent().unwrap())?;
         }
         match fs::hard_link(&global, &view) {
-            Ok(()) => fsutil::sync_dir(view.parent().unwrap())?,
+            Ok(()) => {
+                fsutil::sync_dir(view.parent().unwrap())?;
+                let meta = fs::metadata(&global).at(&global)?;
+                self.record(self.inner.index.link(
+                    holder.id,
+                    digest,
+                    meta.len(),
+                    fsutil::mtime(&meta),
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => held = true,
             Err(e) => return Err(Error::io(&view, e)),
         }
@@ -301,23 +422,55 @@ impl Store {
                     .collect(),
             })
         })?;
-        for dir in scope {
-            let other = Holder { id: 0, dir };
-            if fs::symlink_metadata(other.blob_path(digest)).is_ok() {
-                match self.publish(holder, digest, 0, None) {
-                    Ok(_) => return Ok(true),
-                    // Deleted from the store since.
-                    Err(e) if e.is_not_found() => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
+        if scope.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        let found = if self.index_trusted() {
+            let holders = self.inner.index.holders_of(digest)?;
+            self.with_tree(|tree| holders.iter().any(|h| tree.in_scope(holder.id, *h)))
+        } else {
+            scope
+                .into_iter()
+                .any(|dir| fs::symlink_metadata(Holder { id: 0, dir }.blob_path(digest)).is_ok())
+        };
+        if !found {
+            return Ok(false);
+        }
+        match self.publish(holder, digest, 0, None) {
+            Ok(_) => Ok(true),
+            // Deleted from the store since.
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Returns information about a blob `holder` links, from the index alone,
+    /// or None when the index cannot answer: it is distrusted, or the holder
+    /// does not link the blob. Fast enough to call without a blocking thread.
+    pub fn indexed_info(&self, holder: &Holder, digest: &Digest) -> Option<BlobInfo> {
+        if !self.index_trusted() {
+            return None;
+        }
+        self.index_held(holder, digest).ok()?
+    }
+
+    fn index_held(&self, holder: &Holder, digest: &Digest) -> Result<Option<BlobInfo>> {
+        Ok(self.inner.index.held(holder.id, digest)?.map(|h| BlobInfo {
+            digest: h.digest,
+            size: h.size,
+            created_at: h.created_at,
+            updated_at: h.linked_at,
+        }))
     }
 
     /// Returns information about a blob `holder` links, without looking in
     /// its scope.
     fn held_info(&self, holder: &Holder, digest: &Digest) -> Result<BlobInfo> {
+        if self.index_trusted() {
+            return self
+                .index_held(holder, digest)?
+                .ok_or_else(|| Error::NotFound(digest.to_string()));
+        }
         let path = holder.blob_path(digest);
         let meta = fs::metadata(&path).map_err(|e| Error::io_or_not_found(&path, digest, e))?;
         Ok(BlobInfo {
@@ -330,17 +483,23 @@ impl Store {
 
     /// Lists the blobs `holder` links.
     pub fn list(&self, holder: &Holder) -> Result<Vec<BlobInfo>> {
-        let dir = holder.blobs_dir().join("sha256");
+        if self.index_trusted() {
+            return Ok(self
+                .inner
+                .index
+                .holdings(holder.id)?
+                .into_iter()
+                .map(|h| BlobInfo {
+                    digest: h.digest,
+                    size: h.size,
+                    created_at: h.created_at,
+                    updated_at: h.linked_at,
+                })
+                .collect());
+        }
         let mut infos = Vec::new();
-        for entry in fs::read_dir(&dir).at(&dir)? {
-            let entry = entry.at(&dir)?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let Ok(digest) = Digest::parse(&format!("sha256:{name}")) else {
-                continue;
-            };
-            match self.info(holder, &digest) {
+        for digest in self.scan_view(holder)? {
+            match self.held_info(holder, &digest) {
                 Ok(info) => infos.push(info),
                 // Deleted while listing.
                 Err(e) if e.is_not_found() => {}
@@ -367,6 +526,7 @@ impl Store {
         fs::remove_file(&view).map_err(|e| Error::io_or_not_found(&view, digest, e))?;
         // Deleted content must not come back after a restart.
         fsutil::sync_dir(view.parent().unwrap())?;
+        self.record(self.inner.index.unlink(holder.id, digest));
         match fs::metadata(&global) {
             Ok(meta) if meta.nlink() == 1 => fs::remove_file(&global).at(&global),
             Ok(_) => Ok(()),
@@ -453,6 +613,34 @@ impl Store {
         }
         Ok(())
     }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if !self.index_trusted.load(Ordering::Relaxed) {
+            // Left unclean, so the next start rebuilds it.
+            return;
+        }
+        if let Err(e) = self.index.checkpoint().and_then(|()| self.index.close()) {
+            log::warn!("closing the index failed: {e}");
+        }
+    }
+}
+
+/// The digests named by the entries of `dir`.
+fn scan_digests(dir: &Path) -> Result<Vec<Digest>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).at(dir)? {
+        if let Some(digest) = entry
+            .at(dir)?
+            .file_name()
+            .to_str()
+            .and_then(|n| Digest::parse(&format!("sha256:{n}")).ok())
+        {
+            out.push(digest);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

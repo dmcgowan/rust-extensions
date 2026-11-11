@@ -20,6 +20,7 @@ log = { workspace = true, features = ["std"] }
 nix = { workspace = true, features = ["fs"] }
 prost = { workspace = true, features = ["derive", "std"] }
 prost-types = { workspace = true, features = ["std"] }
+redb = "4.5"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }

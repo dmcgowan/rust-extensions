@@ -103,6 +103,11 @@ impl ContentStore for Endpoint {
     type ReadStream = BoxStream<'static, Result<Bytes>>;
 
     async fn info(&self, digest: Digest) -> Result<Info> {
+        // Content the endpoint holds is answered from the index in place;
+        // anything else may link from the scope, which touches the disk.
+        if let Some(held) = self.store.indexed_info(&self.holder, &digest) {
+            return Ok(info(held));
+        }
         self.run(move |store, holder| store.info(holder, &digest))
             .await
             .map(info)

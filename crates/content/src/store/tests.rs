@@ -395,3 +395,122 @@ fn removes_incomplete_endpoints_at_startup() {
     assert!(!partial.exists());
     store.with_tree(|tree| assert!(tree.resolve(ROOT, &["a".into()]).is_ok()));
 }
+
+fn usage(store: &Store, holder: &Holder) -> (u64, u64, u64) {
+    let u = store.usage(holder.id).unwrap();
+    (u.bytes, u.exclusive, u.blobs)
+}
+
+#[test]
+fn accounts_exclusive_and_shared_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let a = write(&f.store, &f.c1, "a", b"aaaa").unwrap();
+    write(&f.store, &f.c1, "b", b"bb").unwrap();
+    assert_eq!(usage(&f.store, &f.c1), (6, 6, 2));
+
+    // Shared with p: only b stays exclusive to c1.
+    f.store.info(&f.p, &a).unwrap();
+    assert_eq!(usage(&f.store, &f.c1), (6, 2, 2));
+    assert_eq!(usage(&f.store, &f.p), (4, 0, 1));
+
+    // c1 lets go of a: p now holds it alone.
+    f.store.delete(&f.c1, &a).unwrap();
+    assert_eq!(usage(&f.store, &f.c1), (2, 2, 1));
+    assert_eq!(usage(&f.store, &f.p), (4, 4, 1));
+}
+
+#[test]
+fn the_index_answers_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write(&f.store, &f.c2, "a", b"indexed").unwrap();
+    let info = f.store.info(&f.c2, &digest).unwrap();
+    assert_eq!(info.size, 7);
+    assert_eq!(f.store.list(&f.c2).unwrap(), vec![info]);
+    assert_eq!(
+        f.store.inner.index.holders_of(&digest).unwrap(),
+        vec![f.c2.id]
+    );
+}
+
+/// A holder's content and usage, to compare across restarts.
+type HolderState = (HolderId, Vec<(Digest, u64)>, (u64, u64, u64));
+
+/// Records a state of the store to compare across restarts.
+fn snapshot(store: &Store) -> Vec<HolderState> {
+    let mut ids: Vec<HolderId> = store.with_tree(|t| t.nodes().map(|n| n.id()).collect());
+    ids.sort();
+    ids.into_iter()
+        .map(|id| {
+            let holder = store.holder(id).unwrap();
+            let mut held: Vec<(Digest, u64)> = store
+                .list(&holder)
+                .unwrap()
+                .into_iter()
+                .map(|i| (i.digest, i.size))
+                .collect();
+            held.sort();
+            (id, held, usage(store, &holder))
+        })
+        .collect()
+}
+
+#[test]
+fn rebuilds_the_index_after_an_unclean_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = {
+        let f = family(&dir, &[]);
+        let a = write(&f.store, &f.c1, "a", b"one").unwrap();
+        write(&f.store, &f.c2, "b", b"two").unwrap();
+        f.store.info(&f.p, &a).unwrap();
+        let before = snapshot(&f.store);
+        // A crash: the index is never closed, and keeps the last checkpoint.
+        f.store.inner.index_trusted.store(false, Ordering::Relaxed);
+        before
+    };
+    let store = open(&dir);
+    assert_eq!(snapshot(&store), before);
+}
+
+#[test]
+fn a_clean_restart_keeps_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = {
+        let f = family(&dir, &[]);
+        write(&f.store, &f.g, "a", b"kept").unwrap();
+        snapshot(&f.store)
+    };
+    let store = open(&dir);
+    assert_eq!(snapshot(&store), before);
+}
+
+#[test]
+fn uses_the_filesystem_when_the_index_is_distrusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write(&f.store, &f.c1, "a", b"fs").unwrap();
+    f.store.inner.index_trusted.store(false, Ordering::Relaxed);
+    assert_eq!(f.store.info(&f.c1, &digest).unwrap().size, 2);
+    assert_eq!(f.store.list(&f.c1).unwrap().len(), 1);
+    // Scope falls back to looking in the parent's and subtree's views.
+    f.store.info(&f.p, &digest).unwrap();
+    assert!(f.store.usage(f.p.id).is_err());
+}
+
+#[test]
+fn startup_removes_blobs_no_holder_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = {
+        let store = open(&dir);
+        let digest = write(&store, &store.root(), "a", b"orphan").unwrap();
+        // A crash after unlinking the view's link but before removing the
+        // blob.
+        fs::remove_file(store.root().blob_path(&digest)).unwrap();
+        store.inner.index_trusted.store(false, Ordering::Relaxed);
+        store.global_path(&digest)
+    };
+    assert!(orphan.exists());
+    let _store = open(&dir);
+    assert!(!orphan.exists());
+}
