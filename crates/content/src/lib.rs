@@ -27,6 +27,10 @@ pub use tonic;
 
 mod convert;
 mod digest;
+#[cfg(unix)]
+pub mod endpoint;
+#[cfg(unix)]
+pub mod store;
 mod wrap;
 
 pub use digest::{Digest, DigestError, Digester};
