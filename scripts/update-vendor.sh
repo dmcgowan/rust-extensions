@@ -46,3 +46,4 @@ function sync_crate() {
 sync_crate "shim-protos" $TEMP_DIR
 sync_crate "snapshots" $TEMP_DIR
 sync_crate "client" $TEMP_DIR
+sync_crate "content" $TEMP_DIR
