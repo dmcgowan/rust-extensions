@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init()?;
 
     let (socket, state) = parse_args()?;
-    let store = Store::open(Config { state })?;
+    let store = Store::open(Config::new(state))?;
     let endpoint = Arc::new(Endpoint::new(store.clone(), store.root()));
 
     let _ = std::fs::remove_file(&socket);

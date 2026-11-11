@@ -19,10 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use super::*;
 
 pub(crate) fn open(dir: &tempfile::TempDir) -> Store {
-    Store::open(Config {
-        state: dir.path().join("state"),
-    })
-    .unwrap()
+    Store::open(Config::new(dir.path().join("state"))).unwrap()
 }
 
 pub(crate) fn write(store: &Store, holder: &Holder, r#ref: &str, data: &[u8]) -> Result<Digest> {
@@ -187,9 +184,214 @@ fn one_process_per_state_directory() {
     let dir = tempfile::tempdir().unwrap();
     let _store = open(&dir);
     assert!(matches!(
-        Store::open(Config {
-            state: dir.path().join("state"),
-        }),
+        Store::open(Config::new(dir.path().join("state"))),
         Err(Error::Unavailable(_))
     ));
+}
+
+/// root → p → {c1 → g, c2}, all shared unless `isolated` names one.
+pub(crate) struct Family {
+    pub store: Store,
+    pub root: Holder,
+    pub p: Holder,
+    pub c1: Holder,
+    pub c2: Holder,
+    pub g: Holder,
+}
+
+pub(crate) fn family(dir: &tempfile::TempDir, isolated: &[&str]) -> Family {
+    let store = open(dir);
+    let spec = |name: &str| EndpointSpec {
+        policy: if isolated.contains(&name) {
+            Policy::Isolated
+        } else {
+            Policy::Shared
+        },
+        ..Default::default()
+    };
+    let p = store.create_endpoint(ROOT, "p", spec("p")).unwrap().id();
+    let c1 = store.create_endpoint(p, "c1", spec("c1")).unwrap().id();
+    let c2 = store.create_endpoint(p, "c2", spec("c2")).unwrap().id();
+    let g = store.create_endpoint(c1, "g", spec("g")).unwrap().id();
+    Family {
+        root: store.root(),
+        p: store.holder(p).unwrap(),
+        c1: store.holder(c1).unwrap(),
+        c2: store.holder(c2).unwrap(),
+        g: store.holder(g).unwrap(),
+        store,
+    }
+}
+
+impl Family {
+    fn get(&self, name: &str) -> &Holder {
+        match name {
+            "root" => &self.root,
+            "p" => &self.p,
+            "c1" => &self.c1,
+            "c2" => &self.c2,
+            "g" => &self.g,
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn shares_with_the_parent_and_the_subtree_only() {
+    // (holder of the content, requester, whether the requester can take it)
+    let cases = [
+        ("root", "p", true),
+        ("c1", "p", true),
+        ("c2", "p", true),
+        ("g", "p", true),
+        ("p", "c1", true),
+        ("g", "c1", true),
+        ("root", "c1", false),
+        ("c2", "c1", false),
+        ("p", "c2", true),
+        ("root", "c2", false),
+        ("c1", "c2", false),
+        ("g", "c2", false),
+        ("c1", "g", true),
+        ("root", "g", false),
+        ("p", "g", false),
+        ("c2", "g", false),
+        ("p", "root", true),
+        ("g", "root", true),
+    ];
+    for (holder, requester, visible) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let f = family(&dir, &[]);
+        let digest = write(&f.store, f.get(holder), "x", holder.as_bytes()).unwrap();
+        let got = f.store.info(f.get(requester), &digest);
+        assert_eq!(
+            got.is_ok(),
+            visible,
+            "{requester} taking content held by {holder}: {got:?}"
+        );
+        if visible {
+            // Taking content links it into the requester's view.
+            assert!(f.store.open_blob(f.get(requester), &digest).is_ok());
+            assert_eq!(nlink(&f.store, &digest), 3);
+        }
+    }
+}
+
+#[test]
+fn content_moves_once_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write(&f.store, &f.c1, "x", b"from c1").unwrap();
+    assert!(f.store.info(&f.c2, &digest).unwrap_err().is_not_found());
+    f.store.info(&f.p, &digest).unwrap();
+    f.store.info(&f.c2, &digest).unwrap();
+}
+
+#[test]
+fn isolated_endpoints_upload_in_full_and_store_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &["c1"]);
+    let digest = write(&f.store, &f.p, "x", b"shared").unwrap();
+    assert!(f.store.info(&f.c1, &digest).unwrap_err().is_not_found());
+    // A full upload commits by linking the stored blob, as new content.
+    assert_eq!(write(&f.store, &f.c1, "x", b"shared").unwrap(), digest);
+    f.store.info(&f.c1, &digest).unwrap();
+    assert_eq!(nlink(&f.store, &digest), 3);
+}
+
+#[test]
+fn unrelated_endpoints_store_content_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write(&f.store, &f.c2, "x", b"same").unwrap();
+    assert!(f.store.info(&f.g, &digest).unwrap_err().is_not_found());
+    assert_eq!(write(&f.store, &f.g, "x", b"same").unwrap(), digest);
+    assert_eq!(nlink(&f.store, &digest), 3);
+}
+
+#[test]
+fn deleting_from_one_endpoint_keeps_it_for_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write(&f.store, &f.c1, "x", b"kept").unwrap();
+    f.store.info(&f.p, &digest).unwrap();
+    f.store.delete(&f.c1, &digest).unwrap();
+    assert!(f
+        .store
+        .held_info(&f.c1, &digest)
+        .unwrap_err()
+        .is_not_found());
+    f.store.info(&f.p, &digest).unwrap();
+    f.store.delete(&f.p, &digest).unwrap();
+    assert!(!f.store.global_path(&digest).exists());
+}
+
+#[test]
+fn the_tree_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = {
+        let f = family(&dir, &["c2"]);
+        (f.p.id, f.c1.id, f.c2.id, f.g.id)
+    };
+    let store = open(&dir);
+    store.with_tree(|tree| {
+        assert_eq!(tree.resolve(ROOT, &["p".into()]).unwrap(), ids.0);
+        assert_eq!(
+            tree.resolve(ROOT, &["p".into(), "c1".into(), "g".into()])
+                .unwrap(),
+            ids.3
+        );
+        assert_eq!(tree.get(ids.2).unwrap().record.policy, Policy::Isolated);
+    });
+    // New endpoints do not reuse ids.
+    let new = store
+        .create_endpoint(ROOT, "q", EndpointSpec::default())
+        .unwrap();
+    assert!(new.id() > ids.3);
+}
+
+#[test]
+fn rejects_invalid_and_duplicate_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    for id in ["", "-a", "a/b", "..", &"a".repeat(65)] {
+        assert!(matches!(
+            store.create_endpoint(ROOT, id, EndpointSpec::default()),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    store
+        .create_endpoint(ROOT, "a", EndpointSpec::default())
+        .unwrap();
+    assert!(store
+        .create_endpoint(ROOT, "a", EndpointSpec::default())
+        .unwrap_err()
+        .is_already_exists());
+    let mut parent = ROOT;
+    for i in 0..8 {
+        parent = store
+            .create_endpoint(parent, &format!("d{i}"), EndpointSpec::default())
+            .unwrap()
+            .id();
+    }
+    assert!(matches!(
+        store.create_endpoint(parent, "deep", EndpointSpec::default()),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn removes_incomplete_endpoints_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = open(&dir);
+        store
+            .create_endpoint(ROOT, "a", EndpointSpec::default())
+            .unwrap();
+    }
+    let partial = dir.path().join("state/root/endpoints/partial");
+    fs::create_dir_all(partial.join("blobs")).unwrap();
+    let store = open(&dir);
+    assert!(!partial.exists());
+    store.with_tree(|tree| assert!(tree.resolve(ROOT, &["a".into()]).is_ok()));
 }

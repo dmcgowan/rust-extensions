@@ -21,6 +21,7 @@ nix = { workspace = true, features = ["fs"] }
 prost = { workspace = true, features = ["derive", "std"] }
 prost-types = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
 simple_logger = { workspace = true, features = ["timestamps"] }
 thiserror.workspace = true
@@ -31,7 +32,6 @@ tonic-prost.workspace = true
 
 [dev-dependencies]
 containerd-client = { path = "../client" }
-serde_json = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 tokio-stream = { version = "0.1", default-features = false, features = ["net", "sync"] }
 tonic = { workspace = true, features = ["channel"] }

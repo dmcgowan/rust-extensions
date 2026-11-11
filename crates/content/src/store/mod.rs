@@ -21,8 +21,10 @@
 //!   lock                       flock, one process per state directory
 //!   blobs/sha256/<hex>         every blob, read-only
 //!   root/                      the root endpoint
+//!     endpoint.json            its record
 //!     blobs/sha256/<hex>       hardlinks: the content the endpoint holds
 //!     ingest/<sha256(ref)>/    ingests
+//!     endpoints/<id>/          child endpoints, the same layout
 //!   trash/                     removed directories awaiting deletion
 //! ```
 //!
@@ -37,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::SystemTime,
 };
@@ -48,9 +50,11 @@ pub mod error;
 mod fsutil;
 mod ingest;
 mod locks;
+pub mod tree;
 
 pub use error::{Error, Result};
 pub use ingest::{IngestStatus, IngestWriter};
+pub use tree::{EndpointRecord, EndpointSpec, Node, Policy, Tree};
 
 use self::{
     error::IoContext,
@@ -79,6 +83,20 @@ pub struct Config {
     /// The state directory. Everything the store keeps is under it, on one
     /// filesystem.
     pub state: PathBuf,
+    /// The sharing policy of the root endpoint when it is created.
+    pub root_policy: Policy,
+    /// How deep endpoints may be nested below the root.
+    pub max_depth: usize,
+}
+
+impl Config {
+    pub fn new(state: impl Into<PathBuf>) -> Self {
+        Config {
+            state: state.into(),
+            root_policy: Policy::Shared,
+            max_depth: 8,
+        }
+    }
 }
 
 /// A directory of links to blobs, with the ingests that write into it.
@@ -104,6 +122,7 @@ impl Holder {
 
 struct Inner {
     state: PathBuf,
+    tree: RwLock<Tree>,
     digest_locks: DigestLocks,
     ingest_locks: IngestLocks,
     trash_seq: AtomicU64,
@@ -155,17 +174,46 @@ impl Store {
             }
         }
 
+        let (tree, orphans) =
+            Tree::load(&state.join("root"), config.root_policy, config.max_depth)?;
         let store = Store {
             inner: Arc::new(Inner {
                 state: state.clone(),
+                tree: RwLock::new(tree),
                 digest_locks: DigestLocks::new(),
                 ingest_locks: IngestLocks::default(),
                 trash_seq: AtomicU64::new(0),
                 _lock: lock,
             }),
         };
+        for orphan in orphans {
+            log::warn!("removing incomplete endpoint {}", orphan.display());
+            let trash = store.trash_path();
+            fs::rename(&orphan, &trash).at(&orphan)?;
+        }
         store.empty_trash()?;
         Ok(store)
+    }
+
+    /// Runs `f` with the endpoint tree.
+    pub fn with_tree<T>(&self, f: impl FnOnce(&Tree) -> T) -> T {
+        f(&self.inner.tree.read().unwrap())
+    }
+
+    /// The holder of endpoint `id`.
+    pub fn holder(&self, id: HolderId) -> Result<Holder> {
+        self.with_tree(|tree| {
+            tree.get(id).map(|node| Holder {
+                id,
+                dir: node.dir.clone(),
+            })
+        })
+    }
+
+    /// Creates the endpoint `id` under `parent`.
+    pub fn create_endpoint(&self, parent: HolderId, id: &str, spec: EndpointSpec) -> Result<Node> {
+        let mut tree = self.inner.tree.write().unwrap();
+        tree.create(parent, id, spec).cloned()
     }
 
     pub fn state(&self) -> &Path {
@@ -174,10 +222,7 @@ impl Store {
 
     /// The root endpoint's holder.
     pub fn root(&self) -> Holder {
-        Holder {
-            id: ROOT,
-            dir: self.inner.state.join("root"),
-        }
+        self.holder(ROOT).expect("the root endpoint exists")
     }
 
     fn global_path(&self, digest: &Digest) -> PathBuf {
@@ -226,8 +271,53 @@ impl Store {
         Ok(held)
     }
 
-    /// Returns information about a blob `holder` links.
+    /// Returns information about a blob `holder` links. Under the shared
+    /// policy, a blob the holder does not link is linked from its scope when
+    /// an endpoint there holds it (§8).
     pub fn info(&self, holder: &Holder, digest: &Digest) -> Result<BlobInfo> {
+        match self.held_info(holder, digest) {
+            Err(e) if e.is_not_found() => {
+                if self.take_from_scope(holder, digest)? {
+                    self.held_info(holder, digest)
+                } else {
+                    Err(e)
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// Links `digest` into `holder` from the first endpoint in its scope
+    /// holding it. Returns whether it did.
+    fn take_from_scope(&self, holder: &Holder, digest: &Digest) -> Result<bool> {
+        let scope = self.with_tree(|tree| {
+            let node = tree.get(holder.id)?;
+            Ok::<_, Error>(match node.record.policy {
+                Policy::Isolated => Vec::new(),
+                Policy::Shared => tree
+                    .scope(holder.id)
+                    .into_iter()
+                    .filter_map(|id| tree.get(id).ok().map(|n| n.dir.clone()))
+                    .collect(),
+            })
+        })?;
+        for dir in scope {
+            let other = Holder { id: 0, dir };
+            if fs::symlink_metadata(other.blob_path(digest)).is_ok() {
+                match self.publish(holder, digest, 0, None) {
+                    Ok(_) => return Ok(true),
+                    // Deleted from the store since.
+                    Err(e) if e.is_not_found() => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns information about a blob `holder` links, without looking in
+    /// its scope.
+    fn held_info(&self, holder: &Holder, digest: &Digest) -> Result<BlobInfo> {
         let path = holder.blob_path(digest);
         let meta = fs::metadata(&path).map_err(|e| Error::io_or_not_found(&path, digest, e))?;
         Ok(BlobInfo {
