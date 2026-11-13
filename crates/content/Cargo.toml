@@ -52,3 +52,7 @@ ignored = ["prost", "tonic-prost", "protobuf"]
 [[bench]]
 name = "store"
 harness = false
+
+[[bench]]
+name = "protocols"
+harness = false
