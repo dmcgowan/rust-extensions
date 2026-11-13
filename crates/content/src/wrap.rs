@@ -45,7 +45,7 @@ const LIST_BATCH_SIZE: usize = 100;
 
 /// Implements the content GRPC services on top of a [`ContentStore`].
 pub struct Wrapper<S: ContentStore> {
-    store: Arc<S>,
+    pub(crate) store: Arc<S>,
 }
 
 impl<S: ContentStore> Clone for Wrapper<S> {
@@ -217,12 +217,17 @@ impl<S: ContentStore> Content for Wrapper<S> {
 /// responses carry the digest of the data written so far, which containerd
 /// reads back after a commit. The stream ends after a COMMIT or when the
 /// client closes its side, which leaves the ingest to be resumed.
-fn write<S: ContentStore>(
+pub(crate) fn write<S, R>(
     store: Arc<S>,
-    mut requests: Streaming<WriteContentRequest>,
-) -> impl futures::Stream<Item = Result<WriteContentResponse, Status>> + Send + 'static {
+    requests: R,
+) -> impl futures::Stream<Item = Result<WriteContentResponse, Status>> + Send + 'static
+where
+    S: ContentStore,
+    R: futures::Stream<Item = Result<WriteContentRequest, Status>> + Send + 'static,
+{
     async_stream::try_stream! {
-        let Some(mut req) = requests.message().await? else {
+        let mut requests = Box::pin(requests);
+        let Some(mut req) = requests.next().await.transpose()? else {
             return;
         };
         if req.r#ref.is_empty() {
@@ -310,7 +315,7 @@ fn write<S: ContentStore>(
 
             yield msg;
 
-            match requests.message().await? {
+            match requests.next().await.transpose()? {
                 Some(next) => req = next,
                 None => return,
             }

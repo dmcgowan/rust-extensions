@@ -35,6 +35,8 @@ mod digest;
 pub mod endpoint;
 #[cfg(unix)]
 pub mod store;
+#[cfg(unix)]
+pub mod ttrpc;
 mod wrap;
 
 pub use digest::{Digest, DigestError, Digester};

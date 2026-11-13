@@ -13,6 +13,7 @@ homepage.workspace = true
 
 [dependencies]
 async-stream = "0.3.6"
+async-trait.workspace = true
 bytes = "1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures = { workspace = true, features = ["std", "alloc"] }
@@ -21,6 +22,7 @@ log = { workspace = true, features = ["std"] }
 nix = { workspace = true, features = ["fs"] }
 prost = { workspace = true, features = ["derive", "std"] }
 prost-types = { workspace = true, features = ["std"] }
+protobuf = { version = "3.7", default-features = false, features = ["with-bytes"] }
 redb = "4.5"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
@@ -31,6 +33,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 tonic = { workspace = true, features = ["codegen", "router", "server"] }
 tonic-prost.workspace = true
+ttrpc = { version = "0.10", default-features = false, features = ["async", "rustprotobuf"] }
 
 [dev-dependencies]
 containerd-client = { path = "../client" }
@@ -41,9 +44,10 @@ tonic = { workspace = true, features = ["channel"] }
 
 [build-dependencies]
 tonic-prost-build.workspace = true
+ttrpc-codegen = "0.7.0"
 
 [package.metadata.cargo-machete]
-ignored = ["prost", "tonic-prost"]
+ignored = ["prost", "tonic-prost", "protobuf"]
 
 [[bench]]
 name = "store"
