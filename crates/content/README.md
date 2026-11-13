@@ -79,4 +79,29 @@ The root endpoint's blobs are in containerd's local layout under
 `<state>/root/blobs`; `Admin.GetEndpoint` returns the blobs directory of any
 endpoint, for `exports.blobs`. `containerd-content --help` lists every flag.
 
+## Running the store inside containerd
+
+The crate also builds as `libcontainerd_content.so`, a shared library which
+containerd loads to run the store as a content plugin,
+`io.containerd.content.v1.shared`. Build it with the `ffi` profile, which
+turns a panic into an error instead of ending containerd:
+
+```bash
+cargo rustc -p containerd-content --profile ffi --lib --crate-type cdylib
+```
+
+The library is built on request rather than declared in `Cargo.toml`: a
+declared `cdylib` is built once per panic strategy when tests and binaries
+are built together, to the same file.
+
+The library implements the plugin ABI of
+[docs/plugin-abi.md](docs/plugin-abi.md): containerd initializes the plugin,
+connects to it over socket pairs and closes it, and reads committed content
+from the blobs directory it exports. The ABI is implemented by the `plugin`
+module, which knows nothing of the content store; `src/library.rs` is the
+store's plugin.
+
+[containerd/library](containerd/library/) is the Go loader of such
+libraries.
+
 The design of the store is in [docs/design.md](docs/design.md).

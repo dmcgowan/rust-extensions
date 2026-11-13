@@ -95,7 +95,8 @@ mod time_nanos {
 }
 
 /// What a new endpoint is created with.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EndpointSpec {
     pub policy: Policy,
     pub admin: bool,

@@ -157,10 +157,51 @@ jobs:
         with:
           go-version-file: crates/content/tests/conformance/go.mod
 
+      # The library suite (CONTENT_LIBRARY) needs content proxy changes no
+      # containerd release has yet, so only check that the library builds.
+      - run: cargo rustc -p containerd-content --profile ffi --lib --crate-type cdylib
+
       - name: Conformance
         env:
           CONTAINERD_SRC: ${{ github.workspace }}/src/github.com/containerd/containerd
         run: cargo test -p containerd-content --test conformance -- --nocapture
+
+  plugin-library:
+    name: Plugin Library Loader
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The content store's library, which the loader's tests load: the store
+      # builds on Linux and macOS.
+      - if: runner.os != 'Windows'
+        run: ./scripts/install-protobuf.sh
+        shell: bash
+      - if: runner.os != 'Windows'
+        run: |
+          cargo rustc -p containerd-content --profile ffi --lib --crate-type cdylib
+          ext=so
+          if [[ "$RUNNER_OS" == macOS ]]; then ext=dylib; fi
+          echo "CONTENT_LIBRARY=$PWD/target/ffi/libcontainerd_content.$ext" >> "$GITHUB_ENV"
+        shell: bash
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: crates/content/containerd/library/go.mod
+
+      - name: Loader
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+        working-directory: crates/content/containerd/library
 
   linux-integration:
     name: Linux Integration

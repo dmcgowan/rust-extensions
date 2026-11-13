@@ -34,6 +34,12 @@ mod digest;
 #[cfg(unix)]
 pub mod endpoint;
 #[cfg(unix)]
+pub mod ffi;
+#[cfg(unix)]
+pub mod library;
+#[cfg(unix)]
+pub mod plugin;
+#[cfg(unix)]
 pub mod store;
 #[cfg(unix)]
 pub mod ttrpc;

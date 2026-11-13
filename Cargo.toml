@@ -24,6 +24,12 @@ opt-level = "z"
 codegen-units = 1
 strip = true
 
+# Shared libraries loaded into another process must not abort it on a
+# panic: containerd-content's C interface catches panics and reports them.
+[profile.ffi]
+inherits = "release"
+panic = "unwind"
+
 # Common for all crates
 # See https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace
 [workspace.package]

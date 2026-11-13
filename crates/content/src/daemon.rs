@@ -14,7 +14,11 @@
    limitations under the License.
 */
 
-//! Serves every endpoint of a store on its own socket.
+//! The standalone daemon: serves every endpoint of a store on its own
+//! socket.
+//!
+//! A process which loads the store as a library does not run it:
+//! [`crate::library`] serves endpoints on connections the process hands in.
 
 use std::{
     collections::HashMap,
