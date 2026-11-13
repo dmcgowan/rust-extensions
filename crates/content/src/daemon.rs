@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -28,7 +28,7 @@ use tokio::{net::UnixListener, sync::oneshot, task::JoinHandle};
 use tokio_stream::wrappers::UnixListenerStream;
 
 use crate::{
-    admin::AdminService,
+    admin::{AdminService, Host},
     api::admin::v1::admin_server::AdminServer,
     endpoint::{blocking, Endpoint},
     server,
@@ -71,6 +71,9 @@ struct Serving {
 
 /// The servers of every endpoint of a store.
 pub struct Daemon {
+    /// The daemon itself, for serving endpoints created through the Admin
+    /// API.
+    this: Weak<Daemon>,
     store: Store,
     config: DaemonConfig,
     servers: tokio::sync::Mutex<HashMap<HolderId, Serving>>,
@@ -80,7 +83,8 @@ impl Daemon {
     /// Serves the root endpoint, and every other endpoint of the store at
     /// the address it was created with.
     pub async fn start(store: Store, config: DaemonConfig) -> Result<Arc<Daemon>> {
-        let daemon = Arc::new(Daemon {
+        let daemon = Arc::new_cyclic(|this| Daemon {
+            this: this.clone(),
             store,
             config,
             servers: Default::default(),
@@ -96,8 +100,10 @@ impl Daemon {
         Ok(daemon)
     }
 
-    pub fn store(&self) -> &Store {
-        &self.store
+    fn this(&self) -> Result<Arc<Daemon>> {
+        self.this
+            .upgrade()
+            .ok_or_else(|| Error::Unavailable("the store is shutting down".into()))
     }
 
     pub fn config(&self) -> &DaemonConfig {
@@ -185,13 +191,27 @@ impl Daemon {
         let _ = std::fs::remove_file(&serving.address);
     }
 
-    /// Creates an endpoint under `parent` and serves it.
-    pub async fn create(
-        self: &Arc<Self>,
-        parent: HolderId,
-        id: &str,
-        mut spec: EndpointSpec,
-    ) -> Result<Node> {
+    /// Stops every endpoint.
+    pub async fn shutdown(&self) {
+        let ids: Vec<HolderId> = self.servers.lock().await.keys().copied().collect();
+        for id in ids {
+            self.stop(id).await;
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Host for Daemon {
+    fn store(&self) -> &Store {
+        &self.store
+    }
+
+    fn default_limit_ingests(&self) -> u64 {
+        self.config.default_limit_ingests
+    }
+
+    /// Creates an endpoint under `parent` and serves it on its socket.
+    async fn create(&self, parent: HolderId, id: &str, mut spec: EndpointSpec) -> Result<Node> {
         let path = self.store.with_tree(|tree| {
             let mut path = tree.get(parent)?.path.clone();
             path.push(id.to_string());
@@ -205,7 +225,8 @@ impl Daemon {
         }
         let (store, name) = (self.store.clone(), id.to_string());
         let node = blocking(move || store.create_endpoint(parent, &name, spec)).await?;
-        if let Err(e) = self.serve(node.id()).await {
+        let this = self.this()?;
+        if let Err(e) = this.serve(node.id()).await {
             // An endpoint nobody can reach is removed again.
             let store = self.store.clone();
             let id = node.id();
@@ -215,10 +236,9 @@ impl Daemon {
         Ok(node)
     }
 
-    /// Tears down endpoint `id` and its subtree, deepest first. Unless
-    /// `wait` is false, returns once the space is released, with the bytes
-    /// released.
-    pub async fn delete(&self, id: HolderId, wait: bool) -> Result<u64> {
+    /// Stops the servers of endpoint `id` and its subtree, deepest first,
+    /// then tears them down.
+    async fn delete(&self, id: HolderId, wait: bool) -> Result<u64> {
         let mut ids = self.store.with_tree(|tree| {
             tree.get(id)?;
             Ok::<_, Error>(tree.descendants(id))
@@ -237,14 +257,6 @@ impl Daemon {
             Ok(freed)
         })
         .await
-    }
-
-    /// Stops every endpoint.
-    pub async fn shutdown(&self) {
-        let ids: Vec<HolderId> = self.servers.lock().await.keys().copied().collect();
-        for id in ids {
-            self.stop(id).await;
-        }
     }
 }
 
