@@ -140,6 +140,19 @@ jobs:
     strategy:
       matrix:
         containerd: [v2.1.9, v2.2.6, v2.3.7, v2.4.2]
+        include:
+          # proxy.WithLocalBlobs is only in main.
+          - containerd: main
+            localblobs: 1
+          # Cleanup in the content service is in containerd/containerd#14676.
+          # Drop this entry once it merges.
+          - containerd: refs/pull/14676/head
+            localblobs: 1
+
+    env:
+      CONTAINERD_SRC: ${{ github.workspace }}/src/github.com/containerd/containerd
+      CONTAINERD_LOCALBLOBS: ${{ matrix.localblobs || 0 }}
+      CONTENT_LIBRARY: ${{ github.workspace }}/target/ffi/libcontainerd_content.so
 
     steps:
       - uses: actions/checkout@v7
@@ -157,13 +170,9 @@ jobs:
         with:
           go-version-file: crates/content/tests/conformance/go.mod
 
-      # The library suite (CONTENT_LIBRARY) needs content proxy changes no
-      # containerd release has yet, so only check that the library builds.
       - run: cargo rustc -p containerd-content --profile ffi --lib --crate-type cdylib
 
       - name: Conformance
-        env:
-          CONTAINERD_SRC: ${{ github.workspace }}/src/github.com/containerd/containerd
         run: cargo test -p containerd-content --test conformance -- --nocapture
 
   plugin-library:

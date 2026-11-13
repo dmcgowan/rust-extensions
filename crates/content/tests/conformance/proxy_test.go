@@ -21,7 +21,6 @@ package conformance
 import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/content/proxy"
-	"google.golang.org/grpc"
 )
 
 // localBlobsVariants is only false: this containerd's proxy cannot read
@@ -29,6 +28,6 @@ import (
 // proxy.WithLocalBlobs.
 var localBlobsVariants = []bool{false}
 
-func newProxy(conn *grpc.ClientConn, _ string) content.Store {
-	return proxy.NewContentStore(conn)
+func newProxy(client any, _ string) content.Store {
+	return proxy.NewContentStore(client)
 }

@@ -56,16 +56,26 @@ fn content_test_suite() {
             src.join("api").display()
         ));
     }
+    go_mod.push_str(&format!(
+        "replace github.com/containerd/rust-extensions/crates/content/containerd/library => {}\n",
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("containerd/library")
+            .display()
+    ));
     std::fs::write(work.path().join("go.mod"), go_mod).unwrap();
 
+    let binary = Path::new(env!("CARGO_BIN_EXE_containerd-content"));
     let go = |args: &[&str]| {
-        let status = Command::new("go")
-            .args(args)
+        let mut cmd = Command::new("go");
+        cmd.args(args)
             .current_dir(work.path())
-            .env("CONTENT_PLUGIN", env!("CARGO_BIN_EXE_containerd-content"))
-            .env("GOFLAGS", "-mod=mod")
-            .status()
-            .expect("go runs");
+            .env("CONTENT_PLUGIN", binary)
+            .env("GOFLAGS", "-mod=mod");
+        // The library, built with cargo rustc --crate-type cdylib.
+        if let Some(library) = std::env::var_os("CONTENT_LIBRARY") {
+            cmd.env("CONTENT_LIBRARY", library);
+        }
+        let status = cmd.status().expect("go runs");
         assert!(status.success(), "go {} failed", args.join(" "));
     };
     go(&["mod", "tidy"]);

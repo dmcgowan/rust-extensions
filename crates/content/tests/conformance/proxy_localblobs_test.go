@@ -21,14 +21,13 @@ package conformance
 import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/content/proxy"
-	"google.golang.org/grpc"
 )
 
 var localBlobsVariants = []bool{false, true}
 
-func newProxy(conn *grpc.ClientConn, blobs string) content.Store {
+func newProxy(client any, blobs string) content.Store {
 	if blobs == "" {
-		return proxy.NewContentStore(conn)
+		return proxy.NewContentStore(client)
 	}
-	return proxy.NewContentStore(conn, proxy.WithLocalBlobs(blobs))
+	return proxy.NewContentStore(client, proxy.WithLocalBlobs(blobs))
 }

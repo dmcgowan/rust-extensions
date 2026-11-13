@@ -42,9 +42,13 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// plugin starts the binary for one test case. The returned function stops
-// it.
-type plugin func(root string) (address string, blobs string, stop func(), err error)
+// plugin starts the store for one test case, with its state under root, and
+// returns containerd's proxy store for it, reading blobs directly when
+// localBlobs is set. The returned function stops it.
+type plugin func(root string, localBlobs bool) (content.Store, func(), error)
+
+// server starts a store serving GRPC on a socket.
+type server func(root string) (address string, blobs string, stop func(), err error)
 
 // start runs CONTENT_PLUGIN with its state under root and serves the root
 // endpoint.
@@ -81,9 +85,15 @@ func waitForSocket(address string) error {
 	}
 }
 
-// connect starts the plugin and returns containerd's proxy store for it.
-func connect(p plugin, root string, localBlobs bool) (content.Store, func() error, error) {
-	address, blobs, stop, err := p(root)
+// overGRPC connects containerd's proxy to a server over GRPC.
+func overGRPC(start server) plugin {
+	return func(root string, localBlobs bool) (content.Store, func(), error) {
+		return connect(start, root, localBlobs)
+	}
+}
+
+func connect(start server, root string, localBlobs bool) (content.Store, func(), error) {
+	address, blobs, stop, err := start(root)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -100,17 +110,19 @@ func connect(p plugin, root string, localBlobs bool) (content.Store, func() erro
 	if !localBlobs {
 		blobs = ""
 	}
-	return newProxy(conn, blobs), func() error {
+	return newProxy(conn, blobs), func() {
 		conn.Close()
 		stop()
-		return nil
 	}, nil
 }
 
 func proxyStore(p plugin, localBlobs bool) testsuite.StoreInitFn {
 	return func(ctx context.Context, root string) (context.Context, content.Store, func() error, error) {
-		cs, done, err := connect(p, root, localBlobs)
-		return ctx, cs, done, err
+		cs, stop, err := p(root, localBlobs)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return ctx, cs, func() error { stop(); return nil }, nil
 	}
 }
 
@@ -118,13 +130,13 @@ func proxyStore(p plugin, localBlobs bool) testsuite.StoreInitFn {
 // containerd does when the plugin replaces the built-in content store.
 func metadataStore(p plugin, localBlobs bool, opts ...metadata.DBOpt) testsuite.StoreInitFn {
 	return func(ctx context.Context, root string) (context.Context, content.Store, func() error, error) {
-		cs, done, err := connect(p, root, localBlobs)
+		cs, stop, err := p(root, localBlobs)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		db, err := bolt.Open(filepath.Join(root, "metadata.db"), 0o660, nil)
 		if err != nil {
-			done()
+			stop()
 			return nil, nil, nil, err
 		}
 		var count atomic.Uint64
@@ -146,12 +158,14 @@ func metadataStore(p plugin, localBlobs bool, opts ...metadata.DBOpt) testsuite.
 		})
 		return ctx, metadata.NewDB(db, cs, nil, opts...).ContentStore(), func() error {
 			db.Close()
-			return done()
+			stop()
+			return nil
 		}, nil
 	}
 }
 
 func requirePlugin(t *testing.T) {
+	t.Helper()
 	if os.Getenv("CONTENT_PLUGIN") == "" {
 		t.Skip("CONTENT_PLUGIN is not set")
 	}
@@ -177,7 +191,7 @@ func suites(t *testing.T, p plugin) {
 
 func TestRootEndpoint(t *testing.T) {
 	requirePlugin(t)
-	suites(t, start)
+	suites(t, overGRPC(start))
 }
 
 // startChild serves the root endpoint and creates a child of it through the
@@ -197,7 +211,7 @@ func startChild(root string) (string, string, func(), error) {
 
 func TestChildEndpoint(t *testing.T) {
 	requirePlugin(t)
-	suites(t, startChild)
+	suites(t, overGRPC(startChild))
 }
 
 // rawCodec passes encoded messages through, so the harness needs no
