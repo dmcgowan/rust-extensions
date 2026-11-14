@@ -865,6 +865,7 @@ opening a writer.
 
 | Operation | Order | Crash in between leaves |
 |---|---|---|
+| Open an ingest | mkdir → write `startedat`, `total`, `data` → write `ref` by rename, none synced | An ingest without a `ref`, or with a `ref` the crash emptied. The rebuild removes it; the client did not see it committed and writes it again. |
 | Commit | fsync data → rename to global → fsync dir → link to view → fsync view dir → index → remove ingest | A global blob with no view link and link count 1. The rebuild treats it as pending. The client did not see success and retries. |
 | Take from scope | link → index | A link the index lacks. The rebuild adds it, and containerd's GC deletes it if unused. |
 | Delete | unlink → fsync view dir → index | Either the link is still present, and the client did not see success, or it is durably gone and the rebuild settles the index. |
@@ -890,7 +891,8 @@ index is not fsynced because the filesystem is always the authority.
    accounting from the index and run in normal mode.
 5. **Unclean shutdown:** start in **degraded mode** and rebuild in the
    background, in one pass:
-   1. Remove ingests without a `ref` file and links whose blob is gone.
+   1. Remove ingests without an intact `ref` file, one whose sha256 names
+      the ingest directory, and links whose blob is gone.
    2. Read each holder's `blobs/sha256/` and `fstat` each linked blob to
       rebuild `holdings`, `holders_of`, holder counts and accounting.
    3. Remove stored blobs with link count 1.
@@ -1029,9 +1031,10 @@ service. A store that defers removal releases deleted content in
 
 | Path | Work |
 |---|---|
-| `Info` hit | One redb read transaction |
+| `Info` hit | One redb read transaction, on the RPC task: it takes about a microsecond, less than a handoff to the blocking pool |
 | `Info` taken from scope | Index range scan (a few entries), O(depth) ancestor walk, one `linkat`, one non-durable index write |
 | `Write` | `pwrite` plus sha256 update per chunk, on the blocking pool. sha2 uses SHA-NI or ARMv8 SHA extensions when available. |
+| Opening an ingest | A directory and four small files, none synced |
 | `Commit` | Three fsyncs (data, `blobs/`, the view directory) plus a rename, a link and an index write |
 | `Read` (RPC) | 1 MiB `pread` into a `Bytes` buffer, streamed. Direct reads avoid this path. |
 | `Delete` | One `unlinkat`, one directory fsync and a non-durable index write |

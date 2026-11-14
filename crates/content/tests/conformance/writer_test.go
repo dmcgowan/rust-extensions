@@ -27,11 +27,12 @@ import (
 )
 
 // ttrpcChunk is the most content one write sends, well within TTRPC's 4MiB
-// message limit.
+// message limit. containerd's client for the plugin, in containerd/clients,
+// sends up to 4MiB less 64KiB.
 const ttrpcChunk = 2 << 20
 
 // ttrpcStore is containerd's content proxy over TTRPC, with its writers kept
-// within TTRPC's limits.
+// within TTRPC's limits as containerd's client for the plugin keeps them.
 type ttrpcStore struct {
 	content.Store
 }

@@ -135,7 +135,7 @@ jobs:
   content-conformance:
     name: Content Conformance
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     strategy:
       matrix:
@@ -144,14 +144,17 @@ jobs:
           # proxy.WithLocalBlobs is only in main.
           - containerd: main
             localblobs: 1
-          # Cleanup in the content service is in containerd/containerd#14676.
-          # Drop this entry once it merges.
+          # Cleanup in the content service, which the plugin in
+          # crates/content/containerd needs, is in containerd/containerd#14676.
+          # Test the plugin on main once it merges.
           - containerd: refs/pull/14676/head
             localblobs: 1
+            plugin: 1
 
     env:
       CONTAINERD_SRC: ${{ github.workspace }}/src/github.com/containerd/containerd
       CONTAINERD_LOCALBLOBS: ${{ matrix.localblobs || 0 }}
+      CONTAINERD_PLUGIN: ${{ matrix.plugin || 0 }}
       CONTENT_LIBRARY: ${{ github.workspace }}/target/ffi/libcontainerd_content.so
 
     steps:

@@ -47,5 +47,5 @@ CONTAINERD_SRC=~/src/containerd CONTENT_LIBRARY=$PWD/target/ffi/libcontainerd_co
 containerd's content proxy writes in chunks of up to 8 MiB, beyond TTRPC's
 4 MiB message limit, and a writer's `Close` after `Commit` closes the TTRPC
 stream a second time, which TTRPC reports as an error. `writer_test.go`
-wraps the proxy's writers to keep within TTRPC's limits, writing in chunks
-of 2 MiB.
+wraps the proxy's writers to keep within TTRPC's limits, as containerd's
+client for the plugin does, writing in chunks of 2 MiB.

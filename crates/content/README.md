@@ -101,7 +101,8 @@ from the blobs directory it exports. The ABI is implemented by the `plugin`
 module, which knows nothing of the content store; `src/library.rs` is the
 store's plugin.
 
-[containerd/library](containerd/library/) is the Go loader of such
-libraries.
+[containerd/](containerd/) holds the Go side: the loader, which discovers
+the library next to containerd's executable, and containerd's client for
+the plugin.
 
 The design of the store is in [docs/design.md](docs/design.md).
