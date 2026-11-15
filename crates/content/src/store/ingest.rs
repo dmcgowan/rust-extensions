@@ -31,9 +31,9 @@ use std::{
 
 use super::{
     error::{Error, IoContext, Result},
-    fsutil,
+    fsutil, labels,
     locks::IngestGuard,
-    Holder, Staged, Store,
+    Holder, Labels, Staged, Store,
 };
 use crate::{Digest, Digester};
 
@@ -314,6 +314,18 @@ impl IngestWriter {
     /// store does. Content stored for another holder, or deleted and not yet
     /// cleaned up, is linked and committed as new content.
     pub fn commit(self, size: u64, expected: Option<&Digest>) -> Result<Digest> {
+        self.commit_with_labels(size, expected, &Labels::new())
+    }
+
+    /// Commits the ingest as `commit` does, giving the new holding `labels`.
+    /// Content the holder already has keeps its labels.
+    pub fn commit_with_labels(
+        self,
+        size: u64,
+        expected: Option<&Digest>,
+        labels: &Labels,
+    ) -> Result<Digest> {
+        labels::validate(labels)?;
         let data = self.dir.join("data");
         let len = self.digester.len();
         if size != 0 && size != len {
@@ -339,6 +351,7 @@ impl IngestWriter {
                 path: &data,
                 len,
             }),
+            labels,
         )?;
         // The data is published or redundant, so the ingest goes.
         fsutil::remove_tree(&self.dir)?;

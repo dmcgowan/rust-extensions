@@ -15,7 +15,8 @@
 */
 
 //! Measures the latency of operations which sync to disk: commit and
-//! delete, and cleanup after them. Criterion's benchmarks cover the rest.
+//! delete, with and without labels, and cleanup after them. Criterion's
+//! benchmarks cover the rest.
 //!
 //! ```text
 //! cargo run --release -p containerd-content --example latency -- <dir> [ops]
@@ -25,7 +26,8 @@
 
 use std::time::{Duration, Instant};
 
-use containerd_content::store::{Config, Store};
+use containerd_content::store::{Config, Labels, Store};
+
 fn main() {
     let dir = std::env::args().nth(1).expect("usage: latency <dir> [ops]");
     let n: u32 = std::env::args()
@@ -34,34 +36,42 @@ fn main() {
         .unwrap_or(50);
     let store = Store::open(Config::new(format!("{dir}/state"))).unwrap();
     let root = store.root();
-    let (mut commits, mut deletes) = (Vec::new(), Vec::new());
-    for i in 0..n {
-        let data = i.to_le_bytes().repeat(1024);
+    let labeled = Labels::from([("containerd.io/gc.root".into(), "now".into())]);
+    let mut freed = 0;
+    let mut cleanup = Duration::ZERO;
+    for (name, labels) in [("", Labels::new()), ("labeled ", labeled)] {
+        let (mut commits, mut deletes) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let data = format!("{name}{i}").repeat(512);
+            let t = Instant::now();
+            let mut w = store
+                .writer(&root, &format!("{name}r{i}"), None, None)
+                .unwrap();
+            w.write(data.as_bytes()).unwrap();
+            let d = w.commit_with_labels(0, None, &labels).unwrap();
+            commits.push(t.elapsed());
+            let t = Instant::now();
+            store.delete(&root, &d).unwrap();
+            deletes.push(t.elapsed());
+        }
         let t = Instant::now();
-        let mut w = store.writer(&root, &format!("r{i}"), None, None).unwrap();
-        w.write(&data).unwrap();
-        let d = w.commit(0, None).unwrap();
-        commits.push(t.elapsed());
-        let t = Instant::now();
-        store.delete(&root, &d).unwrap();
-        deletes.push(t.elapsed());
+        freed += store.cleanup().unwrap().blobs.len();
+        cleanup += t.elapsed();
+        println!(
+            "{name}commit p50 {:?} p99 {:?}",
+            p(&mut commits, 0.5),
+            p(&mut commits, 0.99)
+        );
+        println!(
+            "{name}delete p50 {:?} p99 {:?}",
+            p(&mut deletes, 0.5),
+            p(&mut deletes, 0.99)
+        );
     }
-    let t = Instant::now();
-    let freed = store.cleanup().unwrap();
-    let cleanup = t.elapsed();
-    let p = |v: &mut Vec<Duration>, q: f64| {
-        v.sort();
-        v[((v.len() - 1) as f64 * q) as usize]
-    };
-    println!(
-        "commit p50 {:?} p99 {:?}",
-        p(&mut commits, 0.5),
-        p(&mut commits, 0.99)
-    );
-    println!(
-        "delete p50 {:?} p99 {:?}",
-        p(&mut deletes, 0.5),
-        p(&mut deletes, 0.99)
-    );
-    println!("cleanup of {} blobs {:?}", freed.blobs.len(), cleanup);
+    println!("cleanup of {freed} blobs {cleanup:?}");
+}
+
+fn p(v: &mut [Duration], q: f64) -> Duration {
+    v.sort();
+    v[((v.len() - 1) as f64 * q) as usize]
 }

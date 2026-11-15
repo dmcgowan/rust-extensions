@@ -21,7 +21,7 @@ use std::{collections::HashMap, os::unix::fs::FileExt, sync::Arc};
 use futures::{stream::BoxStream, StreamExt};
 
 use crate::{
-    store::{BlobInfo, Error, Holder, IngestStatus, IngestWriter, Result, Store},
+    store::{BlobInfo, Error, Holder, IngestStatus, IngestWriter, Labels, Result, Store},
     Bytes, ContentStore, ContentWriter, Digest, Info, Status, READ_CHUNK_SIZE,
 };
 
@@ -42,8 +42,44 @@ fn info(blob: BlobInfo) -> Info {
         size: blob.size,
         created_at: blob.created_at,
         updated_at: blob.updated_at,
-        labels: HashMap::new(),
+        labels: blob.labels,
     }
+}
+
+/// Applies an update of `fieldpaths` from `labels` to `current`, as
+/// containerd's local store does: no paths or `labels` replaces every label,
+/// and `labels.<key>` sets one, removing it when `labels` has no value for
+/// it.
+fn apply_update(
+    current: &mut Labels,
+    mut labels: HashMap<String, String>,
+    fieldpaths: Option<Vec<String>>,
+) -> Result<()> {
+    let paths = fieldpaths.unwrap_or_default();
+    if paths.is_empty() || paths.iter().any(|p| p == "labels") {
+        if let Some(path) = paths
+            .iter()
+            .find(|p| *p != "labels" && !p.starts_with("labels."))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "cannot update {path:?} field on content info"
+            )));
+        }
+        *current = labels;
+        return Ok(());
+    }
+    for path in &paths {
+        let Some(key) = path.strip_prefix("labels.") else {
+            return Err(Error::InvalidArgument(format!(
+                "cannot update {path:?} field on content info"
+            )));
+        };
+        match labels.remove(key).filter(|v| !v.is_empty()) {
+            Some(value) => current.insert(key.to_string(), value),
+            None => current.remove(key),
+        };
+    }
+    Ok(())
 }
 
 fn status(status: IngestStatus) -> Status {
@@ -113,10 +149,16 @@ impl ContentStore for Endpoint {
             .map(info)
     }
 
-    async fn update(&self, _info: Info, _fieldpaths: Option<Vec<String>>) -> Result<Info> {
-        Err(Error::FailedPrecondition(
-            "content labels are not supported".into(),
-        ))
+    async fn update(&self, update: Info, fieldpaths: Option<Vec<String>>) -> Result<Info> {
+        let digest = update.digest;
+        let labels = update.labels;
+        self.run(move |store, holder| {
+            store.update_labels(holder, &digest, |current| {
+                apply_update(current, labels, fieldpaths)
+            })
+        })
+        .await
+        .map(info)
     }
 
     async fn list(&self, filters: Vec<String>) -> Result<Self::InfoStream> {
@@ -275,12 +317,57 @@ impl ContentWriter for EndpointWriter {
         mut self,
         size: u64,
         expected: Option<Digest>,
-        _labels: HashMap<String, String>,
+        labels: HashMap<String, String>,
     ) -> Result<Digest> {
         let writer = self
             .writer
             .take()
             .ok_or_else(|| Error::Internal("writer lost after a failed operation".into()))?;
-        blocking(move || writer.commit(size, expected.as_ref())).await
+        blocking(move || writer.commit_with_labels(size, expected.as_ref(), &labels)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(pairs: &[(&str, &str)]) -> Labels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn paths(p: &[&str]) -> Option<Vec<String>> {
+        Some(p.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn updates_labels_by_fieldpath_as_containerd_does() {
+        let current = labels(&[("k1", "v1"), ("k2", "v2"), ("k3", "v3")]);
+        let update = labels(&[("k1", "new"), ("k4", "v4")]);
+        for (fieldpaths, want) in [
+            (None, labels(&[("k1", "new"), ("k4", "v4")])),
+            (paths(&[]), labels(&[("k1", "new"), ("k4", "v4")])),
+            (paths(&["labels"]), labels(&[("k1", "new"), ("k4", "v4")])),
+            // A key the update has no value for is removed.
+            (
+                paths(&["labels.k1", "labels.k3"]),
+                labels(&[("k1", "new"), ("k2", "v2")]),
+            ),
+        ] {
+            let mut got = current.clone();
+            apply_update(&mut got, update.clone(), fieldpaths.clone()).unwrap();
+            assert_eq!(got, want, "fieldpaths {fieldpaths:?}");
+        }
+        for fieldpaths in [paths(&["size"]), paths(&["labels", "size"])] {
+            let mut got = current.clone();
+            let err = apply_update(&mut got, update.clone(), fieldpaths.clone()).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "fieldpaths {fieldpaths:?}: {err}"
+            );
+            assert_eq!(got, current);
+        }
     }
 }

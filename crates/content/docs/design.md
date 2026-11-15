@@ -46,6 +46,11 @@ library (§4). It is the basis for a peer-to-peer content store.
 - **Size-limited subtrees.** Each endpoint can carry a size limit covering
   its subtree. An endpoint handed to a container then cannot be used to fill
   the host's disk (§11).
+- **Keeps content labels.** Each endpoint has its own labels for the content
+  it holds, kept on disk with the same crash guarantees as the content.
+  containerd's metadata layer keeps its own and never sends them, but a
+  client using the store without it, such as a containerd library pulling
+  locally, needs them (§7).
 - **Reclaims disk space synchronously.** containerd ends a garbage
   collection with `Cleanup`, and the space of deleted content is free when it
   returns. A "delete, check disk usage, repeat" loop then never over-deletes
@@ -55,8 +60,6 @@ library (§4). It is the basis for a peer-to-peer content store.
 
 Non-goals for the first version:
 
-- **Labels.** `Update` is not supported and `Info` returns no labels.
-  containerd's metadata layer never sends labels to the backend.
 - **Namespaces.** containerd namespaces are ignored: containerd's metadata
   layer owns them (§2). The endpoint is the only isolation boundary.
 - **Other digest algorithms.** Only sha256.
@@ -259,12 +262,14 @@ daemon checks it at startup by comparing `st_dev`.
   root/                                  root endpoint (a view)
     endpoint.json                        endpoint record
     blobs/sha256/<hex>                   hardlinks: this endpoint's content
+    labels/sha256/<hex>                  this endpoint's labels for a blob, JSON
     ingest/<sha256(ref)>/                one directory per open ingest
       ref  data  total  startedat  updatedat
     endpoints/
       <id>/                              child endpoint, same layout, recursive
         endpoint.json
         blobs/sha256/<hex>
+        labels/sha256/<hex>
         ingest/...
         endpoints/<id>/...
   trash/<generation>/                    removed ingests and subtrees awaiting cleanup
@@ -288,6 +293,16 @@ daemon checks it at startup by comparing `st_dev`.
   filesystem decides whether a blob may be deleted** (§10). The index is never
   what decides.
 
+**Labels**
+- **Labels belong to a holding.** An endpoint's labels for a blob are a JSON
+  object with sorted keys in `labels/sha256/<hex>`, present only when there
+  are labels. Content taken from scope arrives without labels.
+- **Label files are written atomically and synced**, as durable as the link
+  they describe: written to a temporary file, synced, renamed into place,
+  and the directory synced.
+- **A label file never outlives its link at runtime.** The rebuild after a
+  crash removes label files without a link, and temporary files.
+
 **Ingests**
 - Ingest directories are named by `sha256(ref)` and hold the files of
   containerd's local store. `startedat` and `updatedat` hold nanoseconds
@@ -299,7 +314,7 @@ daemon checks it at startup by comparing `st_dev`.
 - An endpoint's path is the list of IDs from the root, written `a/b/c`. The
   root endpoint's path is empty.
 - Children live under `endpoints/`. An ID can then never collide with
-  `blobs`, `ingest` or `endpoint.json`.
+  `blobs`, `labels`, `ingest` or `endpoint.json`.
 - Nesting depth is limited, 8 by default, which keeps filesystem paths well
   under `PATH_MAX`.
 
@@ -344,10 +359,11 @@ a pure Rust, ACID key-value store.
 | Table | Key → value | Used by |
 |---|---|---|
 | `blobs` | `digest` → `{size, created_at, holders: u32}` | `Info` without a `stat`, and accounting |
-| `holdings` | `(holder_id, digest)` → `{linked_at}` | `Walk` (range scan), teardown |
+| `holdings` | `(holder_id, digest)` → `{updated_at}`: when linked, or when its labels last changed | `Walk` (range scan), teardown |
+| `labels` | `(holder_id, digest)` → encoded labels, for holdings with labels | `Info` and `Walk` without reading label files |
 | `holders_of` | `(digest, holder_id)` → `()` | scope checks (§8), exclusive-bytes accounting |
 | `holders` | `holder_id` → `{bytes, exclusive_bytes, blob_count}` | `Usage`, loading size accounting (§11.2) |
-| `meta` | key → value | format version, clean-shutdown flag |
+| `meta` | key → value | format version (2), clean-shutdown flag |
 
 `holder_id` is a `u64` assigned at creation, recorded in `endpoint.json` and
 never reused. The endpoint tree (id → parent, children, policy) is kept in
@@ -376,7 +392,10 @@ memory, loaded from the `endpoint.json` records at startup.
   cleared by the first write after startup.
 - **After a crash the index is rebuilt.** redb rolls back to its last durable
   commit. After an unclean shutdown the index may not match the
-  filesystem, and it is rebuilt from the filesystem (§12).
+  filesystem, and it is rebuilt from the filesystem (§12): links, sizes and
+  label files. An index of another format version is rebuilt the same way.
+- **Labels are copies.** The label files are the authority; losing the
+  index loses no labels.
 - **The index adds no fsync** to Write, Commit or Delete.
 
 ## 7. Content API semantics
@@ -386,16 +405,23 @@ serves it over its own view, V below.
 
 | RPC | Behaviour |
 |---|---|
-| `Info(d)` | If V holds `d`, return `{digest, size, created_at, updated_at = linked_at}` from the index, with no labels. Otherwise, under `shared` policy, apply the scope rule (§8); under `isolated`, return NotFound. Taking a blob from scope is charged against V's limits; over a limit it returns ResourceExhausted (§11.3). |
-| `Update` | FailedPrecondition, the same as containerd's local store without a label store. |
-| `List(filters)` | Range scan `holdings(V, *)` and stream `Info`s in batches of 100. Non-empty filters return Unimplemented in v1. |
+| `Info(d)` | If V holds `d`, return `{digest, size, created_at, updated_at, labels}` from the index. Otherwise, under `shared` policy, apply the scope rule (§8); under `isolated`, return NotFound. Taking a blob from scope is charged against V's limits; over a limit it returns ResourceExhausted (§11.3). |
+| `Update(info, fieldpaths)` | Changes V's labels for `d`, as containerd's local store with a label store does. No field paths, or `labels`, replaces every label; `labels.<key>` sets one label, and removes it when `info` has no value for it. Other paths are InvalidArgument. Sets `updated_at` to now. A blob V does not hold is taken from scope first, as `Info` does, otherwise NotFound. |
+| `List(filters)` | Range scan `holdings(V, *)` and stream `Info`s, with labels, in batches of 100. Non-empty filters return Unimplemented in v1. |
 | `Delete(d)` | Logical delete (§10.2). NotFound if V does not hold `d`. |
 | `Read(d, offset, size)` | V must hold `d`, otherwise NotFound. Stream `pread` chunks of 1 MiB with offsets relative to `offset`. `offset > size`: OutOfRange. `size == 0`, or a range running past the end, means read to the end. |
 | `Status(ref)` | Status of V's ingest `ref`: `{ref, offset, total, started_at, updated_at}`. `expected` is not set. NotFound if there is no such ingest. |
 | `ListStatuses(filters)` | Every ingest of V. Supports the `ref==x` filter; anything else is Unimplemented. |
 | `Write` (stream) | Described below. Written bytes and new ingests are charged against V's limits (§11.3). |
+| `Commit` labels | A new holding gets the commit's labels. Content V already holds returns AlreadyExists and keeps its labels, as containerd's local store does. |
 | `Abort(ref)` | Rename V's ingest directory into `trash/`; it is removed at the next cleanup. NotFound if there is no such ingest. Does not wait for the ingest lock, matching containerd. |
 | `Cleanup` | Synchronous physical removal (§10.3). |
+
+Labels are checked as containerd checks them: a label's key and value
+together take at most 4096 bytes. A holding has at most 256 labels, a limit
+containerd does not set: it bounds what an endpoint keeps about each blob to
+1 MiB, since labels are not charged against size limits. Either check
+failing returns InvalidArgument.
 
 ### Write
 
@@ -639,11 +665,15 @@ graph TD
 1. Take the stripe for `d`.
 2. `unlinkat(V/blobs/sha256/<hex>)`. ENOENT: return NotFound.
 3. fsync `V/blobs/sha256/`.
-4. Index: remove `(V, d)` and `(d, V)`, lower `blobs[d].holders`, and update
+4. `unlinkat(V/labels/sha256/<hex>)`, and when it existed, fsync
+   `V/labels/sha256/`. After the link, so a crash can leave labels without a
+   link, which the rebuild removes, but never a link without its labels.
+5. Index: remove `(V, d)` and `(d, V)`, lower `blobs[d].holders`, and update
    accounting (§6). If `holders` reaches 0, add `d` to `pending`.
-5. Release the stripe.
+6. Release the stripe.
 
-Cost: one `unlinkat`, one directory fsync and one non-durable index write.
+Cost: one `unlinkat`, one directory fsync and one non-durable index write,
+and a second `unlinkat` and fsync for content with labels.
 The fsync keeps deleted content from returning after a restart (§10.1).
 Without it a crash could restore the link, and containerd would read the blob
 through `exports.blobs` while its metadata no longer references it.
@@ -866,18 +896,20 @@ opening a writer.
 | Operation | Order | Crash in between leaves |
 |---|---|---|
 | Open an ingest | mkdir → write `startedat`, `total`, `data` → write `ref` by rename, none synced | An ingest without a `ref`, or with a `ref` the crash emptied. The rebuild removes it; the client did not see it committed and writes it again. |
-| Commit | fsync data → rename to global → fsync dir → link to view → fsync view dir → index → remove ingest | A global blob with no view link and link count 1. The rebuild treats it as pending. The client did not see success and retries. |
+| Commit | fsync data → rename to global → fsync dir → write label file, synced, when there are labels → link to view → fsync view dir → index → remove ingest | A global blob with no view link and link count 1, and labels without a link. The rebuild treats the blob as pending and removes the labels. The client did not see success and retries. |
+| Update labels | write label file, synced → index | The old labels or the new ones, from the file. |
 | Take from scope | link → index | A link the index lacks. The rebuild adds it, and containerd's GC deletes it if unused. |
-| Delete | unlink → fsync view dir → index | Either the link is still present, and the client did not see success, or it is durably gone and the rebuild settles the index. |
+| Delete | unlink → fsync view dir → unlink label file → fsync label dir → index | Either the link is still present with its labels, and the client did not see success, or it is durably gone and the rebuild removes any labels left and settles the index. |
 | Abort | rename into trash → fsync parent | Trash is emptied at startup. |
 | Teardown | stop → rename into trash → unlink links → cleanup | Trash is emptied at startup, and its blobs with link count 1 become pending. |
-| Create endpoint | mkdir → write `endpoint.json` → index → bind | A directory without `endpoint.json` is moved to trash at startup. |
+| Create endpoint | mkdir, syncing each new directory's parent → write `endpoint.json` → index → bind | A directory without `endpoint.json` is moved to trash at startup. |
 
 Blob publication and view links are fsynced because containerd records the
 content once `Commit` returns, and a lost link would leave it pointing at
 content the store does not have. Logical removals are fsynced because deleted
-content and aborted ingests must not return after a restart (§10.1). The
-index is not fsynced because the filesystem is always the authority.
+content and aborted ingests must not return after a restart (§10.1). Label
+files are fsynced because they exist nowhere else. The index is not fsynced
+because the filesystem is always the authority.
 
 ### Startup
 
@@ -892,9 +924,12 @@ index is not fsynced because the filesystem is always the authority.
 5. **Unclean shutdown:** start in **degraded mode** and rebuild in the
    background, in one pass:
    1. Remove ingests without an intact `ref` file, one whose sha256 names
-      the ingest directory, and links whose blob is gone.
-   2. Read each holder's `blobs/sha256/` and `fstat` each linked blob to
-      rebuild `holdings`, `holders_of`, holder counts and accounting.
+      the ingest directory, links whose blob is gone, and label files
+      without a link.
+   2. Read each holder's `blobs/sha256/` and `fstat` each linked blob, and
+      read its label files, to rebuild `holdings`, `holders_of`, `labels`,
+      holder counts and accounting. A labeled holding's `updated_at` is its
+      label file's mtime; other holdings' is the blob's mtime.
    3. Remove stored blobs with link count 1.
    4. Load the size accounting and leave degraded mode.
 
@@ -1036,8 +1071,11 @@ service. A store that defers removal releases deleted content in
 | `Write` | `pwrite` plus sha256 update per chunk, on the blocking pool. sha2 uses SHA-NI or ARMv8 SHA extensions when available. |
 | Opening an ingest | A directory and four small files, none synced |
 | `Commit` | Three fsyncs (data, `blobs/`, the view directory) plus a rename, a link and an index write |
+| `Commit` with labels | Two more fsyncs, for the label file and its directory |
 | `Read` (RPC) | 1 MiB `pread` into a `Bytes` buffer, streamed. Direct reads avoid this path. |
 | `Delete` | One `unlinkat`, one directory fsync and a non-durable index write |
+| `Delete` with labels | One more `unlinkat` and fsync, for the label file |
+| `Update` | Writes the label file, synced: two fsyncs, and a non-durable index write |
 | `Walk` | Index range scan, no `stat` |
 | `Cleanup` | Parallel `fstatat` + `unlinkat` per freed blob, no fsyncs |
 

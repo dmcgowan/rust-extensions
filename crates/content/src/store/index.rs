@@ -14,9 +14,11 @@
    limitations under the License.
 */
 
-//! The index: which holders link which blobs, and what each holder uses.
+//! The index: which holders link which blobs, with their labels, and what
+//! each holder uses.
 //!
-//! The index answers lookups without touching the filesystem. It never
+//! The index answers lookups without touching the filesystem. Everything in
+//! it is a copy of what the filesystem records. It never
 //! decides whether a blob may be deleted: the link count does. Writes are
 //! not durable on their own; a checkpoint makes them durable, and after an
 //! unclean shutdown the index is rebuilt from the filesystem.
@@ -39,15 +41,18 @@ type Raw = [u8; 32];
 
 /// digest → (size, created_at in ns, number of holders)
 const BLOBS: TableDefinition<&Raw, (u64, u64, u32)> = TableDefinition::new("blobs");
-/// (holder, digest) → linked_at in ns
+/// (holder, digest) → updated_at in ns: when the holder linked the blob or
+/// last changed its labels
 const HOLDINGS: TableDefinition<(u64, &Raw), u64> = TableDefinition::new("holdings");
+/// (holder, digest) → encoded labels, for holdings with labels
+const LABELS: TableDefinition<(u64, &Raw), &[u8]> = TableDefinition::new("labels");
 /// (digest, holder) → ()
 const HOLDERS_OF: TableDefinition<(&Raw, u64), ()> = TableDefinition::new("holders_of");
 /// holder → (bytes, exclusive bytes, blobs)
 const HOLDERS: TableDefinition<u64, (u64, u64, u64)> = TableDefinition::new("holders");
-const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+pub(crate) const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 fn raw(digest: &Digest) -> Raw {
     let mut out = [0; 32];
@@ -79,7 +84,9 @@ pub struct Held {
     pub digest: Digest,
     pub size: u64,
     pub created_at: SystemTime,
-    pub linked_at: SystemTime,
+    pub updated_at: SystemTime,
+    /// Encoded labels, empty when there are none.
+    pub labels: Vec<u8>,
 }
 
 /// What a holder uses.
@@ -98,6 +105,9 @@ pub struct Scanned {
     pub digest: Digest,
     pub size: u64,
     pub created_at: SystemTime,
+    pub updated_at: SystemTime,
+    /// Encoded labels, empty when there are none.
+    pub labels: Vec<u8>,
 }
 
 pub(crate) struct Index {
@@ -136,7 +146,7 @@ impl Index {
         Ok(table.get(key).map_err(db_err)?.map(|v| v.value()))
     }
 
-    fn write<T>(
+    pub(crate) fn write<T>(
         &self,
         durability: Durability,
         f: impl FnOnce(&redb::WriteTransaction) -> std::result::Result<T, redb::Error>,
@@ -175,37 +185,74 @@ impl Index {
             txn.delete_table(HOLDINGS)?;
             txn.delete_table(HOLDERS_OF)?;
             txn.delete_table(HOLDERS)?;
+            txn.delete_table(LABELS)?;
             let mut holders_table = txn.open_table(HOLDERS)?;
             for h in holders {
                 holders_table.insert(*h, (0, 0, 0))?;
             }
             drop(holders_table);
             for s in scanned {
+                let d = raw(&s.digest);
                 link_in(
                     txn,
                     s.holder,
-                    &raw(&s.digest),
+                    &d,
                     s.size,
                     nanos(s.created_at),
-                    nanos(s.created_at),
+                    nanos(s.updated_at),
                 )?;
+                if !s.labels.is_empty() {
+                    txn.open_table(LABELS)?
+                        .insert((s.holder, &d), s.labels.as_slice())?;
+                }
             }
             Ok(())
         })
     }
 
-    /// Records that `holder` links `digest`. Linking twice is a no-op.
+    /// Records that `holder` links `digest`, with encoded `labels` when
+    /// there are any. Linking twice is a no-op.
     pub(crate) fn link(
         &self,
         holder: HolderId,
         digest: &Digest,
         size: u64,
         created_at: SystemTime,
+        labels: &[u8],
     ) -> Result<()> {
         let d = raw(digest);
         let now = nanos(SystemTime::now());
         self.write(Durability::None, |txn| {
-            link_in(txn, holder, &d, size, nanos(created_at), now)
+            if link_in(txn, holder, &d, size, nanos(created_at), now)? && !labels.is_empty() {
+                txn.open_table(LABELS)?.insert((holder, &d), labels)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replaces the labels of a holding, empty for none, and dates it
+    /// `updated_at`. Returns whether the holding exists.
+    pub(crate) fn set_labels(
+        &self,
+        holder: HolderId,
+        digest: &Digest,
+        labels: &[u8],
+        updated_at: SystemTime,
+    ) -> Result<bool> {
+        let d = raw(digest);
+        self.write(Durability::None, |txn| {
+            let mut holdings = txn.open_table(HOLDINGS)?;
+            if holdings.get((holder, &d))?.is_none() {
+                return Ok(false);
+            }
+            holdings.insert((holder, &d), nanos(updated_at))?;
+            let mut table = txn.open_table(LABELS)?;
+            if labels.is_empty() {
+                table.remove((holder, &d))?;
+            } else {
+                table.insert((holder, &d), labels)?;
+            }
+            Ok(true)
         })
     }
 
@@ -232,7 +279,7 @@ impl Index {
         let Some(holdings) = holdings else {
             return Ok(None);
         };
-        let Some(linked) = holdings.get((holder, &d)).map_err(db_err)? else {
+        let Some(updated) = holdings.get((holder, &d)).map_err(db_err)? else {
             return Ok(None);
         };
         let Some(blobs) = open_read(&txn, BLOBS)? else {
@@ -246,7 +293,8 @@ impl Index {
             digest: digest.clone(),
             size,
             created_at: time(created),
-            linked_at: time(linked.value()),
+            updated_at: time(updated.value()),
+            labels: labels_of(open_read(&txn, LABELS)?.as_ref(), holder, &d)?,
         }))
     }
 
@@ -257,12 +305,13 @@ impl Index {
         else {
             return Ok(Vec::new());
         };
+        let labels = open_read(&txn, LABELS)?;
         let mut out = Vec::new();
         for entry in holdings
             .range((holder, &[0u8; 32])..=(holder, &[0xffu8; 32]))
             .map_err(db_err)?
         {
-            let (key, linked) = entry.map_err(db_err)?;
+            let (key, updated) = entry.map_err(db_err)?;
             let (_, d) = key.value();
             if let Some(blob) = blobs.get(d).map_err(db_err)? {
                 let (size, created, _) = blob.value();
@@ -270,7 +319,8 @@ impl Index {
                     digest: unraw(d),
                     size,
                     created_at: time(created),
-                    linked_at: time(linked.value()),
+                    updated_at: time(updated.value()),
+                    labels: labels_of(labels.as_ref(), holder, d)?,
                 });
             }
         }
@@ -323,6 +373,21 @@ fn open_read<K: redb::Key + 'static, V: redb::Value + 'static>(
     }
 }
 
+fn labels_of(
+    table: Option<&redb::ReadOnlyTable<(u64, &'static Raw), &'static [u8]>>,
+    holder: HolderId,
+    d: &Raw,
+) -> Result<Vec<u8>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    Ok(table
+        .get((holder, d))
+        .map_err(db_err)?
+        .map(|v| v.value().to_vec())
+        .unwrap_or_default())
+}
+
 fn adjust(
     holders: &mut redb::Table<u64, (u64, u64, u64)>,
     holder: HolderId,
@@ -350,6 +415,7 @@ fn other_holder(
     Ok(None)
 }
 
+/// Records a holding. Returns whether it is new.
 fn link_in(
     txn: &redb::WriteTransaction,
     holder: HolderId,
@@ -357,10 +423,10 @@ fn link_in(
     size: u64,
     created: u64,
     now: u64,
-) -> std::result::Result<(), redb::Error> {
+) -> std::result::Result<bool, redb::Error> {
     let mut holdings = txn.open_table(HOLDINGS)?;
     if holdings.get((holder, d))?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     holdings.insert((holder, d), now)?;
     let mut holders_of = txn.open_table(HOLDERS_OF)?;
@@ -385,7 +451,7 @@ fn link_in(
         v.2 += 1;
     })?;
     blobs.insert(d, (size, created, n + 1))?;
-    Ok(())
+    Ok(true)
 }
 
 fn unlink_in(
@@ -397,6 +463,7 @@ fn unlink_in(
     if holdings.remove((holder, d))?.is_none() {
         return Ok(None);
     }
+    txn.open_table(LABELS)?.remove((holder, d))?;
     let mut holders_of = txn.open_table(HOLDERS_OF)?;
     holders_of.remove((d, holder))?;
     let mut blobs = txn.open_table(BLOBS)?;

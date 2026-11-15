@@ -26,10 +26,6 @@ use std::{
     process::Command,
 };
 
-/// Tests the store does not keep labels for. containerd's metadata store
-/// keeps labels itself, and runs these tests in full.
-const SKIP: &str = "Test.*/LocalBlobs=.*/Proxy/(Labels|Writer|UpdateStatus)$";
-
 /// The containerd source tree `CONTAINERD_SRC` names, when Go is installed
 /// to test against it.
 fn containerd_src() -> Option<PathBuf> {
@@ -119,7 +115,7 @@ fn content_test_suite() {
         envs.push(("CONTENT_LIBRARY", library));
     }
     go(work.path(), &envs, &["mod", "tidy"]);
-    let mut args = vec!["test", "-count=1", "-skip", SKIP];
+    let mut args = vec!["test", "-count=1"];
     if std::env::var_os("CONTAINERD_LOCALBLOBS").is_some_and(|v| v == "1") {
         args.extend(["-tags", "localblobs"]);
     }

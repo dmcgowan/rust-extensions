@@ -24,6 +24,7 @@
 //!   root/                      the root endpoint
 //!     endpoint.json            its record
 //!     blobs/sha256/<hex>       hardlinks: the content the endpoint holds
+//!     labels/sha256/<hex>      its labels for a blob, when it has any
 //!     ingest/<sha256(ref)>/    ingests
 //!     endpoints/<id>/          child endpoints, the same layout
 //!   trash/                     removed directories awaiting deletion
@@ -52,6 +53,7 @@ mod fsutil;
 mod gc;
 mod index;
 mod ingest;
+mod labels;
 mod locks;
 mod quota;
 pub mod tree;
@@ -60,6 +62,7 @@ pub use error::{Error, Result};
 pub use gc::{Freed, GcConfig};
 pub use index::HolderUsage;
 pub use ingest::{IngestStatus, IngestWriter};
+pub use labels::{Labels, MAX_LABELS, MAX_LABEL_SIZE};
 pub use quota::SubtreeUsage;
 pub use tree::{EndpointRecord, EndpointSpec, Node, Policy, Tree};
 
@@ -82,7 +85,9 @@ pub struct BlobInfo {
     pub digest: Digest,
     pub size: u64,
     pub created_at: SystemTime,
+    /// When the holder linked the blob or last changed its labels.
     pub updated_at: SystemTime,
+    pub labels: Labels,
 }
 
 /// Store configuration.
@@ -399,6 +404,7 @@ impl Store {
         let mut scanned = Vec::new();
         for holder in &holders {
             self.remove_incomplete_ingests(holder)?;
+            let first = scanned.len();
             for digest in self.scan_view(holder)? {
                 let global = self.global_path(&digest);
                 match fs::metadata(&global) {
@@ -407,6 +413,8 @@ impl Store {
                         digest,
                         size: meta.len(),
                         created_at: fsutil::mtime(&meta),
+                        updated_at: fsutil::mtime(&meta),
+                        labels: Vec::new(),
                     }),
                     // A link whose blob is gone cannot be read.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -415,11 +423,48 @@ impl Store {
                     Err(e) => return Err(Error::io(&global, e)),
                 }
             }
+            self.scan_labels(holder, &mut scanned[first..])?;
         }
         let ids: Vec<HolderId> = holders.iter().map(|h| h.id).collect();
         self.inner.index.rebuild(&ids, scanned)?;
         self.remove_unheld()?;
         self.inner.index_trusted.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Reads `holder`'s label files into its scanned holdings, and removes
+    /// label files without a holding: a crash left them, or a temporary file,
+    /// behind.
+    fn scan_labels(&self, holder: &Holder, scanned: &mut [Scanned]) -> Result<()> {
+        let dir = labels::dir(holder);
+        let held: std::collections::HashMap<String, usize> = scanned
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.digest.hex().to_string(), i))
+            .collect();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(&dir, e)),
+        };
+        for entry in entries {
+            let path = entry.at(&dir)?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(&i) = held.get(name) else {
+                fs::remove_file(&path).at(&path)?;
+                continue;
+            };
+            match labels::read(&path) {
+                Ok(Some((found, written))) => {
+                    scanned[i].labels = labels::encode(&found);
+                    scanned[i].updated_at = written;
+                }
+                Ok(None) => {}
+                // Kept for inspection; the next change of the labels
+                // replaces it.
+                Err(e) => log::error!("ignoring unreadable labels: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -536,15 +581,22 @@ impl Store {
     ///
     /// A staged ingest's charge becomes the holding's. Without one, the
     /// holding is charged and the link fails when it is over a limit.
+    ///
+    /// A new holding gets `labels`; one the holder had keeps its own. The
+    /// labels are on disk before the link, so a crash never leaves a link
+    /// whose labels were lost.
     fn publish(
         &self,
         holder: &Holder,
         digest: &Digest,
         staged: Option<Staged<'_>>,
+        labels: &Labels,
     ) -> Result<bool> {
         let global = self.global_path(digest);
         let view = holder.blob_path(digest);
         let _stripe = self.inner.digest_locks.lock(digest);
+        // A holding the holder already has keeps its labels.
+        let write_labels = !labels.is_empty() && fs::symlink_metadata(&view).is_err();
 
         let stored = match fs::symlink_metadata(&global) {
             Ok(_) => true,
@@ -559,6 +611,10 @@ impl Store {
             ingest::seal(staged.file, staged.path)?;
             fs::rename(staged.path, &global).at(&global)?;
             fsutil::sync_dir(global.parent().unwrap())?;
+        }
+        let label_path = labels::path(holder, digest);
+        if write_labels {
+            labels::write(&label_path, labels)?;
         }
         let meta = fs::metadata(&global).at(&global)?;
         let size = meta.len();
@@ -575,15 +631,25 @@ impl Store {
         match fs::hard_link(&global, &view) {
             Ok(()) => {
                 fsutil::sync_dir(view.parent().unwrap())?;
-                self.record(
-                    self.inner
-                        .index
-                        .link(holder.id, digest, size, fsutil::mtime(&meta)),
-                );
+                let encoded = if write_labels {
+                    labels::encode(labels)
+                } else {
+                    Vec::new()
+                };
+                self.record(self.inner.index.link(
+                    holder.id,
+                    digest,
+                    size,
+                    fsutil::mtime(&meta),
+                    &encoded,
+                ));
             }
             Err(e) => {
-                // Not linked, so not held.
+                // Not linked, so not held, and the labels go too.
                 self.inner.quota.lock().unwrap().release(holder.id, size, 0);
+                if write_labels {
+                    labels::write(&label_path, &Labels::new())?;
+                }
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     held = true;
                 } else if e.raw_os_error() == Some(nix::errno::Errno::EMLINK as i32) {
@@ -647,7 +713,7 @@ impl Store {
         if !found {
             return Ok(false);
         }
-        match self.publish(holder, digest, None) {
+        match self.publish(holder, digest, None, &Labels::new()) {
             Ok(_) => Ok(true),
             // Deleted from the store since.
             Err(e) if e.is_not_found() => Ok(false),
@@ -666,12 +732,11 @@ impl Store {
     }
 
     fn index_held(&self, holder: &Holder, digest: &Digest) -> Result<Option<BlobInfo>> {
-        Ok(self.inner.index.held(holder.id, digest)?.map(|h| BlobInfo {
-            digest: h.digest,
-            size: h.size,
-            created_at: h.created_at,
-            updated_at: h.linked_at,
-        }))
+        self.inner
+            .index
+            .held(holder.id, digest)?
+            .map(blob_info)
+            .transpose()
     }
 
     /// Returns information about a blob `holder` links, without looking in
@@ -684,29 +749,58 @@ impl Store {
         }
         let path = holder.blob_path(digest);
         let meta = fs::metadata(&path).map_err(|e| Error::io_or_not_found(&path, digest, e))?;
+        let (labels, updated_at) = labels::read(&labels::path(holder, digest))?
+            .unwrap_or_else(|| (Labels::new(), fsutil::mtime(&meta)));
         Ok(BlobInfo {
             digest: digest.clone(),
             size: meta.len(),
             created_at: fsutil::mtime(&meta),
-            updated_at: fsutil::mtime(&meta),
+            updated_at,
+            labels,
         })
+    }
+
+    /// Changes the labels `holder` has for a blob with `f`, and dates the
+    /// holding now. Under the shared policy, a blob the holder does not link
+    /// is taken from its scope first, as `info` does.
+    pub fn update_labels(
+        &self,
+        holder: &Holder,
+        digest: &Digest,
+        f: impl FnOnce(&mut Labels) -> Result<()>,
+    ) -> Result<BlobInfo> {
+        self.changing()?;
+        self.info(holder, digest)?;
+        let _stripe = self.inner.digest_locks.lock(digest);
+        // Deleted since, or changed by another update.
+        let mut info = self.held_info(holder, digest)?;
+        f(&mut info.labels)?;
+        labels::validate(&info.labels)?;
+        labels::write(&labels::path(holder, digest), &info.labels)?;
+        info.updated_at = SystemTime::now();
+        let encoded = if info.labels.is_empty() {
+            Vec::new()
+        } else {
+            labels::encode(&info.labels)
+        };
+        self.record(
+            self.inner
+                .index
+                .set_labels(holder.id, digest, &encoded, info.updated_at),
+        );
+        Ok(info)
     }
 
     /// Lists the blobs `holder` links.
     pub fn list(&self, holder: &Holder) -> Result<Vec<BlobInfo>> {
         if self.index_trusted() {
-            return Ok(self
+            return self
                 .inner
                 .index
                 .holdings(holder.id)?
                 .into_iter()
-                .map(|h| BlobInfo {
-                    digest: h.digest,
-                    size: h.size,
-                    created_at: h.created_at,
-                    updated_at: h.linked_at,
-                })
-                .collect());
+                .map(blob_info)
+                .collect();
         }
         let mut infos = Vec::new();
         for digest in self.scan_view(holder)? {
@@ -752,6 +846,15 @@ impl Store {
         }
         if sync {
             fsutil::sync_dir(view.parent().unwrap())?;
+        }
+        // After the link, so a crash leaves labels without a link, which the
+        // rebuild removes, and never a link without its labels.
+        let label_path = labels::path(holder, digest);
+        match fs::remove_file(&label_path) {
+            Ok(()) if sync => fsutil::sync_dir(label_path.parent().unwrap())?,
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&label_path, e)),
         }
         let remaining = match self.inner.index.unlink(holder.id, digest) {
             Ok(remaining) => remaining,
@@ -879,6 +982,21 @@ impl Drop for Inner {
             log::warn!("closing the index failed: {e}");
         }
     }
+}
+
+fn blob_info(held: index::Held) -> Result<BlobInfo> {
+    let labels = if held.labels.is_empty() {
+        Labels::new()
+    } else {
+        labels::decode(&held.labels)?
+    };
+    Ok(BlobInfo {
+        digest: held.digest,
+        size: held.size,
+        created_at: held.created_at,
+        updated_at: held.updated_at,
+        labels,
+    })
 }
 
 /// The digests named by the entries of `dir`.

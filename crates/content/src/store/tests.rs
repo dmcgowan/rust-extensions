@@ -496,7 +496,10 @@ fn a_rebuild_removes_ingests_a_crash_damaged() {
     store.wait_ready();
     let statuses = store.statuses(&store.root()).unwrap();
     assert_eq!(
-        statuses.iter().map(|s| s.r#ref.as_str()).collect::<Vec<_>>(),
+        statuses
+            .iter()
+            .map(|s| s.r#ref.as_str())
+            .collect::<Vec<_>>(),
         ["intact"]
     );
 }
@@ -911,5 +914,199 @@ fn recovers_from_a_crash_at_every_step() {
             .unwrap()
             .count(),
         0
+    );
+}
+
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn write_labeled(store: &Store, holder: &Holder, data: &[u8], l: &Labels) -> Result<Digest> {
+    let mut w = store.writer(holder, &format!("labeled-{}", Digest::of(data)), None, None)?;
+    w.write(data)?;
+    w.commit_with_labels(0, None, l)
+}
+
+#[test]
+fn commits_labels_with_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let l = labels(&[("k1", "v1"), ("containerd.io/gc.root", "now")]);
+    let digest = write_labeled(&store, &root, b"labeled", &l).unwrap();
+
+    assert_eq!(store.info(&root, &digest).unwrap().labels, l);
+    assert_eq!(store.list(&root).unwrap()[0].labels, l);
+    assert!(labels::path(&root, &digest).exists());
+    // Unlabeled content has no label file.
+    let plain = write(&store, &root, "plain", b"plain").unwrap();
+    assert!(store.info(&root, &plain).unwrap().labels.is_empty());
+    assert!(!labels::path(&root, &plain).exists());
+}
+
+#[test]
+fn content_the_holder_has_keeps_its_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let first = labels(&[("k", "first")]);
+    let digest = write_labeled(&store, &root, b"data", &first).unwrap();
+    let mut w = store.writer(&root, "again", None, None).unwrap();
+    w.write(b"data").unwrap();
+    let err = w
+        .commit_with_labels(0, None, &labels(&[("k", "second")]))
+        .unwrap_err();
+    assert!(err.is_already_exists());
+    assert_eq!(store.info(&root, &digest).unwrap().labels, first);
+}
+
+#[test]
+fn updates_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let digest = write_labeled(&store, &root, b"data", &labels(&[("k1", "v1")])).unwrap();
+    let before = store.info(&root, &digest).unwrap();
+
+    let updated = store
+        .update_labels(&root, &digest, |l| {
+            l.insert("k2".into(), "v2".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(updated.labels, labels(&[("k1", "v1"), ("k2", "v2")]));
+    assert!(updated.updated_at > before.updated_at);
+    assert_eq!(store.info(&root, &digest).unwrap(), updated);
+
+    // Removing every label removes the file.
+    store
+        .update_labels(&root, &digest, |l| {
+            l.clear();
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.info(&root, &digest).unwrap().labels.is_empty());
+    assert!(!labels::path(&root, &digest).exists());
+
+    let missing = Digest::of(b"missing");
+    assert!(store
+        .update_labels(&root, &missing, |_| Ok(()))
+        .unwrap_err()
+        .is_not_found());
+}
+
+#[test]
+fn rejects_labels_containerd_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let big = labels(&[("k", &"v".repeat(MAX_LABEL_SIZE))]);
+    assert!(matches!(
+        write_labeled(&store, &root, b"data", &big),
+        Err(Error::InvalidArgument(_))
+    ));
+    let digest = write(&store, &root, "plain", b"plain").unwrap();
+    let err = store
+        .update_labels(&root, &digest, |l| {
+            l.extend(big.clone());
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)));
+    assert!(store.info(&root, &digest).unwrap().labels.is_empty());
+}
+
+#[test]
+fn delete_removes_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let root = store.root();
+    let digest = write_labeled(&store, &root, b"data", &labels(&[("k", "v")])).unwrap();
+    store.delete(&root, &digest).unwrap();
+    assert!(!labels::path(&root, &digest).exists());
+    // Committed again without labels, it has none. The blob is still
+    // stored, so it is linked back.
+    assert_eq!(write(&store, &root, "again", b"data").unwrap(), digest);
+    assert!(store.info(&root, &digest).unwrap().labels.is_empty());
+}
+
+#[test]
+fn labels_belong_to_their_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = family(&dir, &[]);
+    let digest = write_labeled(&f.store, &f.c1, b"shared", &labels(&[("k", "v")])).unwrap();
+    // Taken from the subtree without its labels.
+    assert!(f.store.info(&f.p, &digest).unwrap().labels.is_empty());
+    f.store
+        .update_labels(&f.p, &digest, |l| {
+            l.insert("p".into(), "only".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.store.info(&f.c1, &digest).unwrap().labels,
+        labels(&[("k", "v")])
+    );
+}
+
+#[test]
+fn a_rebuild_reads_labels_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (digest, updated, orphan) = {
+        let store = open(&dir);
+        let root = store.root();
+        let digest = write_labeled(&store, &root, b"data", &labels(&[("k", "v")])).unwrap();
+        let updated = store
+            .update_labels(&root, &digest, |l| {
+                l.insert("k2".into(), "v2".into());
+                Ok(())
+            })
+            .unwrap();
+        // Labels a crash left without a link, and a temporary file.
+        let orphan = Digest::of(b"orphan");
+        fs::write(labels::path(&root, &orphan), br#"{"stale":"x"}"#).unwrap();
+        fs::write(labels::dir(&root).join(".x.tmp"), b"{").unwrap();
+        store.inner.index_trusted.store(false, Ordering::Relaxed);
+        // Read from the files while the index is distrusted.
+        assert_eq!(store.info(&root, &digest).unwrap().labels, updated.labels);
+        (digest, updated, orphan)
+    };
+    let store = open(&dir);
+    let root = store.root();
+    let info = store.info(&root, &digest).unwrap();
+    assert_eq!(info.labels, updated.labels);
+    // Dated by the label file, written when the labels last changed.
+    let written = fs::metadata(labels::path(&root, &digest)).unwrap();
+    assert_eq!(info.updated_at, fsutil::mtime(&written));
+    assert!(!labels::path(&root, &orphan).exists());
+    assert!(!labels::dir(&root).join(".x.tmp").exists());
+}
+
+#[test]
+fn an_index_from_before_labels_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = {
+        let store = open(&dir);
+        let root = store.root();
+        write_labeled(&store, &root, b"data", &labels(&[("k", "v")])).unwrap()
+    };
+    {
+        let (index, clean) = Index::open(&dir.path().join("state/index.redb")).unwrap();
+        assert!(clean);
+        index
+            .write(redb::Durability::Immediate, |txn| {
+                txn.open_table(index::META)?.insert("format", 1)?;
+                txn.open_table(index::META)?.insert("clean", 1)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let store = open(&dir);
+    assert_eq!(
+        store.info(&store.root(), &digest).unwrap().labels,
+        labels(&[("k", "v")])
     );
 }

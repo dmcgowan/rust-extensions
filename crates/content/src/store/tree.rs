@@ -188,11 +188,20 @@ pub(crate) fn write_record(dir: &Path, record: &EndpointRecord) -> Result<()> {
     fsutil::write_atomic(&record_path(dir), &data)
 }
 
-/// Creates the directories of an endpoint at `dir`.
+/// Creates the directories of an endpoint at `dir`, durably: links and
+/// labels synced into them must not be lost with the directory.
 fn create_layout(dir: &Path) -> Result<()> {
-    for sub in ["blobs/sha256", "ingest", "endpoints"] {
+    for sub in ["blobs/sha256", "labels/sha256", "ingest", "endpoints"] {
         let d = dir.join(sub);
+        if d.is_dir() {
+            continue;
+        }
         fs::create_dir_all(&d).at(&d)?;
+        let mut synced = d.as_path();
+        while synced != dir {
+            synced = synced.parent().expect("under dir");
+            fsutil::sync_dir(synced)?;
+        }
     }
     Ok(())
 }

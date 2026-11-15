@@ -18,10 +18,6 @@ The harness is copied to a temporary directory, built against that tree with
 `CONTAINERD_LOCALBLOBS=1` when the tree's proxy has `WithLocalBlobs`, to also
 run every suite with containerd reading blobs from `exports.blobs`.
 
-The proxy-only `Labels` test, and the label checks in `Writer` and
-`UpdateStatus`, are skipped: the store does not keep labels, and
-containerd's metadata store keeps them itself.
-
 ## Cleanup
 
 `cleanup_test.go` checks the contract of `Cleanup` in containerd's content
