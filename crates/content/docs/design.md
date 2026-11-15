@@ -407,11 +407,11 @@ serves it over its own view, V below.
 |---|---|
 | `Info(d)` | If V holds `d`, return `{digest, size, created_at, updated_at, labels}` from the index. Otherwise, under `shared` policy, apply the scope rule (§8); under `isolated`, return NotFound. Taking a blob from scope is charged against V's limits; over a limit it returns ResourceExhausted (§11.3). |
 | `Update(info, fieldpaths)` | Changes V's labels for `d`, as containerd's local store with a label store does. No field paths, or `labels`, replaces every label; `labels.<key>` sets one label, and removes it when `info` has no value for it. Other paths are InvalidArgument. Sets `updated_at` to now. A blob V does not hold is taken from scope first, as `Info` does, otherwise NotFound. |
-| `List(filters)` | Range scan `holdings(V, *)` and stream `Info`s, with labels, in batches of 100. Non-empty filters return Unimplemented in v1. |
+| `List(filters)` | Range scan `holdings(V, *)` and stream `Info`s, with labels, in batches of 100, keeping those the filters match (below). |
 | `Delete(d)` | Logical delete (§10.2). NotFound if V does not hold `d`. |
 | `Read(d, offset, size)` | V must hold `d`, otherwise NotFound. Stream `pread` chunks of 1 MiB with offsets relative to `offset`. `offset > size`: OutOfRange. `size == 0`, or a range running past the end, means read to the end. |
 | `Status(ref)` | Status of V's ingest `ref`: `{ref, offset, total, started_at, updated_at}`. `expected` is not set. NotFound if there is no such ingest. |
-| `ListStatuses(filters)` | Every ingest of V. Supports the `ref==x` filter; anything else is Unimplemented. |
+| `ListStatuses(filters)` | Every ingest of V the filters match, on its `ref`. |
 | `Write` (stream) | Described below. Written bytes and new ingests are charged against V's limits (§11.3). |
 | `Commit` labels | A new holding gets the commit's labels. Content V already holds returns AlreadyExists and keeps its labels, as containerd's local store does. |
 | `Abort(ref)` | Rename V's ingest directory into `trash/`; it is removed at the next cleanup. NotFound if there is no such ingest. Does not wait for the ingest lock, matching containerd. |
@@ -422,6 +422,16 @@ together take at most 4096 bytes. A holding has at most 256 labels, a limit
 containerd does not set: it bounds what an endpoint keeps about each blob to
 1 MiB, since labels are not charged against size limits. Either check
 failing returns InvalidArgument.
+
+**Filters** use containerd's syntax (`pkg/filters`), ported in
+`src/filters.rs`: comma-separated selectors that must all match, each a
+field path with an optional `==`, `!=` or `~=` and a value, and any of
+several filters may match. Content has `digest` and `labels.<key>`; ingests
+have `ref`. A filter that does not parse returns InvalidArgument.
+Regular expressions use the `regex` crate, whose syntax is close to Go's;
+both run in linear time. As in containerd, one that does not compile
+matches nothing. Filtering reads every holding from the index; the index
+has no lookup by label.
 
 ### Write
 

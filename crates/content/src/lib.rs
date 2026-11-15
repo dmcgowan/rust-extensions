@@ -36,6 +36,8 @@ pub mod endpoint;
 #[cfg(unix)]
 pub mod ffi;
 #[cfg(unix)]
+mod filters;
+#[cfg(unix)]
 pub mod library;
 #[cfg(unix)]
 pub mod plugin;

@@ -16,11 +16,12 @@
 
 //! Serves one endpoint of the store through the [`ContentStore`] traits.
 
-use std::{collections::HashMap, os::unix::fs::FileExt, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, os::unix::fs::FileExt, sync::Arc};
 
 use futures::{stream::BoxStream, StreamExt};
 
 use crate::{
+    filters::{Fields, Filter},
     store::{BlobInfo, Error, Holder, IngestStatus, IngestWriter, Labels, Result, Store},
     Bytes, ContentStore, ContentWriter, Digest, Info, Status, READ_CHUNK_SIZE,
 };
@@ -93,14 +94,25 @@ fn status(status: IngestStatus) -> Status {
     }
 }
 
-/// Parses the filters of ListStatuses. Only `ref==<ref>` is supported.
-fn ref_filter(filters: &[String]) -> Result<Option<String>> {
-    match filters {
-        [] => Ok(None),
-        [filter] if filter.starts_with("ref==") => Ok(Some(filter[5..].to_string())),
-        _ => Err(Error::Unimplemented(format!(
-            "unsupported filters {filters:?}, only ref==<ref> is supported"
-        ))),
+/// The fields of content containerd's filters match: `digest`, and labels
+/// by key, `labels.<key>`.
+impl Fields for BlobInfo {
+    fn field(&self, path: &[String]) -> Option<Cow<'_, str>> {
+        match path[0].as_str() {
+            "digest" => Some(Cow::Owned(self.digest.to_string())),
+            "labels" if !self.labels.is_empty() => self
+                .labels
+                .get(path[1..].join(".").as_str())
+                .map(|v| Cow::Borrowed(v.as_str())),
+            _ => None,
+        }
+    }
+}
+
+/// The fields of an ingest containerd's filters match: `ref`.
+impl Fields for IngestStatus {
+    fn field(&self, path: &[String]) -> Option<Cow<'_, str>> {
+        (path[0] == "ref").then_some(Cow::Borrowed(self.r#ref.as_str()))
     }
 }
 
@@ -162,12 +174,11 @@ impl ContentStore for Endpoint {
     }
 
     async fn list(&self, filters: Vec<String>) -> Result<Self::InfoStream> {
-        if !filters.is_empty() {
-            return Err(Error::Unimplemented(
-                "filters are not supported when listing content".into(),
-            ));
+        let filter = Filter::parse_all(&filters)?;
+        let mut infos = self.run(|store, holder| store.list(holder)).await?;
+        if !filter.is_always() {
+            infos.retain(|i| filter.matches(i));
         }
-        let infos = self.run(|store, holder| store.list(holder)).await?;
         Ok(futures::stream::iter(infos.into_iter().map(|i| Ok(info(i)))).boxed())
     }
 
@@ -222,11 +233,11 @@ impl ContentStore for Endpoint {
     }
 
     async fn list_statuses(&self, filters: Vec<String>) -> Result<Vec<Status>> {
-        let only = ref_filter(&filters)?;
+        let filter = Filter::parse_all(&filters)?;
         let statuses = self.run(|store, holder| store.statuses(holder)).await?;
         Ok(statuses
             .into_iter()
-            .filter(|s| only.as_ref().is_none_or(|r| *r == s.r#ref))
+            .filter(|s| filter.matches(s))
             .map(status)
             .collect())
     }
@@ -340,6 +351,114 @@ mod tests {
 
     fn paths(p: &[&str]) -> Option<Vec<String>> {
         Some(p.iter().map(|s| s.to_string()).collect())
+    }
+
+    async fn commit(endpoint: &Endpoint, data: &[u8], labels: Labels) -> Digest {
+        let mut w = endpoint
+            .writer(format!("ref-{}", Digest::of(data)), None, None)
+            .await
+            .unwrap();
+        w.write(Bytes::copy_from_slice(data)).await.unwrap();
+        w.commit(0, None, labels).await.unwrap()
+    }
+
+    async fn listed(endpoint: &Endpoint, filters: &[&str]) -> Result<Vec<Digest>> {
+        let filters = filters.iter().map(|f| f.to_string()).collect();
+        let mut digests: Vec<_> = endpoint
+            .list(filters)
+            .await?
+            .map(|i| i.unwrap().digest)
+            .collect()
+            .await;
+        digests.sort();
+        Ok(digests)
+    }
+
+    #[tokio::test]
+    async fn lists_content_matching_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(crate::store::Config::new(dir.path().join("state"))).unwrap();
+        let endpoint = Endpoint::new(store.clone(), store.root());
+        let root = commit(
+            &endpoint,
+            b"root",
+            labels(&[("containerd.io/gc.root", "now")]),
+        )
+        .await;
+        let child = commit(
+            &endpoint,
+            b"child",
+            labels(&[("containerd.io/gc.ref.content.0", &root.to_string())]),
+        )
+        .await;
+        let plain = commit(&endpoint, b"plain", Labels::new()).await;
+        let mut everything = vec![root.clone(), child.clone(), plain.clone()];
+        everything.sort();
+
+        assert_eq!(listed(&endpoint, &[]).await.unwrap(), everything);
+        assert_eq!(
+            listed(&endpoint, &[r#"labels."containerd.io/gc.root""#])
+                .await
+                .unwrap(),
+            vec![root.clone()]
+        );
+        assert_eq!(
+            listed(&endpoint, &[&format!("digest=={plain}")])
+                .await
+                .unwrap(),
+            vec![plain.clone()]
+        );
+        // Any filter may match.
+        let mut either = vec![root.clone(), plain.clone()];
+        either.sort();
+        assert_eq!(
+            listed(
+                &endpoint,
+                &[
+                    r#"labels."containerd.io/gc.root""#,
+                    &format!("digest=={plain}")
+                ]
+            )
+            .await
+            .unwrap(),
+            either
+        );
+        assert_eq!(
+            listed(
+                &endpoint,
+                &[r#"labels."containerd.io/gc.ref.content.0"~=^sha256:"#]
+            )
+            .await
+            .unwrap(),
+            [child]
+        );
+        let err = listed(&endpoint, &["labels.=="]).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn lists_ingests_matching_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(crate::store::Config::new(dir.path().join("state"))).unwrap();
+        let endpoint = Endpoint::new(store.clone(), store.root());
+        for r in ["layer-1", "layer-2", "config"] {
+            drop(endpoint.writer(r.into(), None, None).await.unwrap());
+        }
+        let refs = |statuses: Vec<Status>| {
+            let mut refs: Vec<_> = statuses.into_iter().map(|s| s.r#ref).collect();
+            refs.sort();
+            refs
+        };
+        let only = endpoint
+            .list_statuses(vec!["ref==config".into()])
+            .await
+            .unwrap();
+        assert_eq!(refs(only), ["config"]);
+        let layers = endpoint
+            .list_statuses(vec!["ref~=^layer-".into()])
+            .await
+            .unwrap();
+        assert_eq!(refs(layers), ["layer-1", "layer-2"]);
     }
 
     #[test]

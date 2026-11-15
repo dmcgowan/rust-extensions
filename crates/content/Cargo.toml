@@ -24,6 +24,7 @@ prost = { workspace = true, features = ["derive", "std"] }
 prost-types = { workspace = true, features = ["std"] }
 protobuf = { version = "3.7", default-features = false, features = ["with-bytes"] }
 redb = "4.5"
+regex = "1.13"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
